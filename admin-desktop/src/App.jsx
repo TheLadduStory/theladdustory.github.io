@@ -4461,21 +4461,6 @@ export default function App() {
               </div>
               <div>
                 <button
-                  onClick={() => setAdminSection('slots')}
-                  style={{
-                    background: adminSection === 'slots' ? '#4A121E' : '#F1F5F9',
-                    color: adminSection === 'slots' ? '#fff' : '#475569',
-                    border: 'none',
-                    padding: '9px 16px',
-                    borderRadius: '8px',
-                    fontWeight: '800',
-                    fontSize: '0.88rem',
-                    cursor: 'pointer'
-                  }}
-                >
-                  🕒 Pickup Slots ({pickupSlots.filter(s => s.active !== false).length})
-                </button>
-                <button
                   onClick={() => setAdminSection('social')}
                   style={{
                     background: adminSection === 'social' ? '#FDE68A' : '#FAF6F0',
