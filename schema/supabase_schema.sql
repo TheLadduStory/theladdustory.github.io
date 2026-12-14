@@ -212,3 +212,22 @@ create policy "Allow public insert corporate_leads" on public.corporate_leads fo
 create policy "Allow staff read corporate_leads" on public.corporate_leads for select using (true);
 create policy "Allow staff update corporate_leads" on public.corporate_leads for update using (true);
 
+-- 12. INVENTORY ACTIVE FLAG, MULTI-IMAGE PRIORITY & STORE SETTINGS (PICKUP SLOTS)
+alter table public.products add column if not exists is_active boolean default true;
+alter table public.products add column if not exists images jsonb default '[]'::jsonb;
+
+create table if not exists public.store_settings (
+    id text primary key,
+    config jsonb not null default '{}'::jsonb,
+    updated_at timestamptz default now()
+);
+
+alter table public.store_settings enable row level security;
+drop policy if exists "Allow public read store_settings" on public.store_settings;
+create policy "Allow public read store_settings" on public.store_settings for select using (true);
+drop policy if exists "Allow staff upsert store_settings" on public.store_settings;
+create policy "Allow staff upsert store_settings" on public.store_settings for insert with check (true);
+drop policy if exists "Allow staff update store_settings" on public.store_settings;
+create policy "Allow staff update store_settings" on public.store_settings for update using (true);
+
+

@@ -118,6 +118,78 @@ const trackTelemetry = (payload) => {
   }
 };
 
+const STORE_CONFIG_PHONE_KEY = '__TLS_STORE_CONFIG__';
+
+export const DEFAULT_PICKUP_SLOTS = [
+  { id: 'slot-mon', type: 'WEEKLY', dayOfWeek: 1, dayName: 'Monday', specificDate: '', startTime: '17:00', endTime: '21:00', label: 'Monday Evening Batch', active: true },
+  { id: 'slot-wed', type: 'WEEKLY', dayOfWeek: 3, dayName: 'Wednesday', specificDate: '', startTime: '17:00', endTime: '21:00', label: 'Wednesday Evening Batch', active: true },
+  { id: 'slot-sat', type: 'WEEKLY', dayOfWeek: 6, dayName: 'Saturday', specificDate: '', startTime: '17:00', endTime: '21:00', label: 'Saturday Evening Batch', active: true }
+];
+
+export const normalizeProductImages = (primaryImage, rawImages) => {
+  const list = [];
+  let parsed = rawImages;
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed); } catch (e) { parsed = [parsed]; }
+  }
+  if (Array.isArray(parsed)) {
+    parsed.forEach(img => {
+      if (typeof img === 'string' && img.trim() && !list.includes(img.trim())) {
+        list.push(img.trim());
+      }
+    });
+  }
+  if (typeof primaryImage === 'string' && primaryImage.trim()) {
+    const cleanPrim = primaryImage.trim();
+    if (!list.includes(cleanPrim)) {
+      list.unshift(cleanPrim);
+    }
+  }
+  return list;
+};
+
+const formatOrderFromRow = (order, items = []) => {
+  const rawNotes = order.notes || '';
+  const isPickup = (order.channel && order.channel.includes('PICKUP')) || rawNotes.includes('PICKUP');
+  const isPorter = (order.channel && order.channel.includes('PORTER')) || rawNotes.includes('PORTER');
+  const statusMatch = rawNotes.match(/\[STATUS:([^\]]+)\]/);
+  const slotMatch = rawNotes.match(/\[PICKUP_SLOT:([^\]]+)\]/);
+  const resolvedStatus = statusMatch ? statusMatch[1].trim() : order.order_status;
+  const resolvedSlot = slotMatch ? slotMatch[1].trim() : '';
+  const cleanNotes = rawNotes
+    .replace(/\[STATUS:[^\]]+\]/g, '')
+    .replace(/\[PICKUP_SLOT:[^\]]+\]/g, '')
+    .trim();
+
+  return {
+    orderId: order.order_id,
+    time: new Date(order.created_at).toLocaleString('en-US', {
+      month: '2-digit', day: '2-digit', year: '2-digit',
+      hour: 'numeric', minute: '2-digit', hour12: true
+    }),
+    channel: order.channel || 'ONLINE_STORE',
+    fulfillmentType: isPorter ? 'PORTER' : (isPickup ? 'PICKUP' : 'DELIVERY'),
+    name: order.customer_name,
+    phone: order.customer_phone,
+    address: order.customer_address,
+    status: resolvedStatus,
+    pickupSlot: resolvedSlot,
+    paymentMethod: order.payment_method || 'UPI',
+    paymentStatus: order.payment_status || 'PAID',
+    total: Number(order.total_amount),
+    notes: cleanNotes,
+    items: (items || []).map(i => ({
+      sku: i.sku,
+      name: i.name,
+      packLabel: i.pack_label,
+      cleanWeight: i.clean_weight,
+      unitPrice: Number(i.unit_price),
+      qty: i.qty,
+      image: i.image
+    }))
+  };
+};
+
 /**
  * Fetch orders with strict bounded limits & target phone filtering.
  * CRITICAL EGRESS OPTIMIZATION: Only downloads order items for the fetched orders,
@@ -164,44 +236,11 @@ export const fetchOrdersFromSupabase = async (options = {}) => {
 
     const itemsByOrder = (items || []).reduce((acc, item) => {
       acc[item.order_id] = acc[item.order_id] || [];
-      acc[item.order_id].push({
-        sku: item.sku,
-        name: item.name,
-        packLabel: item.pack_label,
-        cleanWeight: item.clean_weight,
-        unitPrice: Number(item.unit_price),
-        qty: item.qty,
-        image: item.image
-      });
+      acc[item.order_id].push(item);
       return acc;
     }, {});
 
-    return orders.map(o => {
-      const isPickup = (o.channel && o.channel.includes('PICKUP')) || (o.notes && o.notes.includes('PICKUP'));
-      const isPorter = (o.channel && o.channel.includes('PORTER')) || (o.notes && o.notes.includes('PORTER'));
-      const statusMatch = (o.notes || '').match(/\[STATUS:([^\]]+)\]/);
-      const resolvedStatus = statusMatch ? statusMatch[1].trim() : o.order_status;
-      const cleanNotes = (o.notes || '').replace(/\[STATUS:[^\]]+\]/g, '').trim();
-
-      return {
-        orderId: o.order_id,
-        time: new Date(o.created_at).toLocaleString('en-US', {
-          month: '2-digit', day: '2-digit', year: '2-digit',
-          hour: 'numeric', minute: '2-digit', hour12: true
-        }),
-        channel: o.channel || 'ONLINE_STORE',
-        fulfillmentType: isPorter ? 'PORTER' : (isPickup ? 'PICKUP' : 'DELIVERY'),
-        name: o.customer_name,
-        phone: o.customer_phone,
-        address: o.customer_address,
-        status: resolvedStatus,
-        paymentMethod: o.payment_method || 'UPI',
-        paymentStatus: o.payment_status || 'PAID',
-        total: Number(o.total_amount),
-        notes: cleanNotes,
-        items: itemsByOrder[o.order_id] || []
-      };
-    });
+    return orders.map(o => formatOrderFromRow(o, itemsByOrder[o.order_id] || []));
   } catch (err) {
     console.error('[Supabase] fetchOrders error:', err);
     return null;
@@ -230,38 +269,7 @@ export const fetchSingleOrderFromSupabase = async (orderId) => {
 
     if (items) trackTelemetry(items);
 
-    const isPickup = (order.channel && order.channel.includes('PICKUP')) || (order.notes && order.notes.includes('PICKUP'));
-    const isPorter = (order.channel && order.channel.includes('PORTER')) || (order.notes && order.notes.includes('PORTER'));
-    const statusMatch = (order.notes || '').match(/\[STATUS:([^\]]+)\]/);
-    const resolvedStatus = statusMatch ? statusMatch[1].trim() : order.order_status;
-    const cleanNotes = (order.notes || '').replace(/\[STATUS:[^\]]+\]/g, '').trim();
-
-    return {
-      orderId: order.order_id,
-      time: new Date(order.created_at).toLocaleString('en-US', {
-        month: '2-digit', day: '2-digit', year: '2-digit',
-        hour: 'numeric', minute: '2-digit', hour12: true
-      }),
-      channel: order.channel || 'ONLINE_STORE',
-      fulfillmentType: isPorter ? 'PORTER' : (isPickup ? 'PICKUP' : 'DELIVERY'),
-      name: order.customer_name,
-      phone: order.customer_phone,
-      address: order.customer_address,
-      status: resolvedStatus,
-      paymentMethod: order.payment_method || 'UPI',
-      paymentStatus: order.payment_status || 'PAID',
-      total: Number(order.total_amount),
-      notes: cleanNotes,
-      items: (items || []).map(i => ({
-        sku: i.sku,
-        name: i.name,
-        packLabel: i.pack_label,
-        cleanWeight: i.clean_weight,
-        unitPrice: Number(i.unit_price),
-        qty: i.qty,
-        image: i.image
-      }))
-    };
+    return formatOrderFromRow(order, items || []);
   } catch (err) {
     return null;
   }
@@ -283,9 +291,10 @@ export const insertOrderToSupabase = async (order) => {
     const isPorter = order.fulfillmentType === 'PORTER' || (order.channel && order.channel.includes('PORTER'));
     const isPickup = order.fulfillmentType === 'PICKUP';
     const fulfillmentLabel = isPorter ? (order.channel || 'DOORSTEP_PORTER') : (isPickup ? 'STORE_PICKUP' : (order.channel || 'ONLINE_STORE'));
+    const slotTag = order.pickupSlot ? `[PICKUP_SLOT:${order.pickupSlot}]` : '';
     const enrichedNotes = isPorter
       ? `[PORTER DELIVERY] ${order.notes || ''}`.trim()
-      : (isPickup ? `[PICKUP AT KITCHEN] ${order.notes || ''}`.trim() : (order.notes || ''));
+      : (isPickup ? `[PICKUP AT KITCHEN] ${slotTag} ${order.notes || ''}`.trim() : `${slotTag} ${order.notes || ''}`.trim());
 
     // 1. Insert order record
     const { error: orderErr } = await supabaseInstance
@@ -427,25 +436,118 @@ export const updateOrderPaymentStatusInSupabase = async (orderId, paymentStatus,
 };
 
 /**
- * Fetch products from Supabase
+ * Store Config (Pickup Slots & Extended Product Metadata: isActive, prioritized images[])
+ * Reads from store_settings if present, else resiliently uses reserved config row in customers.
+ */
+export const fetchStoreConfigFromSupabase = async () => {
+  if (!supabaseInstance) return null;
+  try {
+    const { data: settingsRow, error: settingsErr } = await supabaseInstance
+      .from('store_settings')
+      .select('config')
+      .eq('id', 'default')
+      .maybeSingle();
+
+    if (!settingsErr && settingsRow && settingsRow.config) {
+      trackTelemetry(settingsRow);
+      return settingsRow.config;
+    }
+  } catch (e) {}
+
+  try {
+    const { data, error } = await supabaseInstance
+      .from('customers')
+      .select('address, last_order_at')
+      .eq('phone', STORE_CONFIG_PHONE_KEY)
+      .maybeSingle();
+
+    if (!error && data && data.address) {
+      trackTelemetry(data);
+      const parsed = JSON.parse(data.address);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    }
+  } catch (e) {
+    console.warn('[Supabase] fetchStoreConfig notice:', e.message);
+  }
+  return null;
+};
+
+export const saveStoreConfigToSupabase = async (partialConfig = {}) => {
+  if (!supabaseInstance) return { success: false, reason: 'NOT_CONFIGURED' };
+  try {
+    const existing = (await fetchStoreConfigFromSupabase()) || {};
+    const merged = {
+      ...existing,
+      ...partialConfig,
+      productMeta: {
+        ...(existing.productMeta || {}),
+        ...(partialConfig.productMeta || {})
+      },
+      updatedAt: new Date().toISOString()
+    };
+
+    try {
+      const { error: settingsErr } = await supabaseInstance
+        .from('store_settings')
+        .upsert({
+          id: 'default',
+          config: merged,
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'id' });
+      if (!settingsErr) return { success: true, config: merged };
+    } catch (e) {}
+
+    const { error } = await supabaseInstance
+      .from('customers')
+      .upsert({
+        phone: STORE_CONFIG_PHONE_KEY,
+        name: 'Store Configuration',
+        address: JSON.stringify(merged),
+        last_order_at: new Date().toISOString()
+      }, { onConflict: 'phone' });
+
+    if (error) throw error;
+    return { success: true, config: merged };
+  } catch (err) {
+    console.error('[Supabase] saveStoreConfig error:', err);
+    return { success: false, error: err.message };
+  }
+};
+
+/**
+ * Fetch products from Supabase (enriched with isActive & prioritized images[])
  */
 export const fetchProductsFromSupabase = async () => {
   if (!supabaseInstance) return null;
   try {
-    const { data, error } = await supabaseInstance
-      .from('products')
-      .select('*')
-      .order('id', { ascending: true });
+    const [prodRes, storeConfig] = await Promise.all([
+      supabaseInstance.from('products').select('*').order('id', { ascending: true }),
+      fetchStoreConfigFromSupabase()
+    ]);
 
+    const { data, error } = prodRes;
     if (error) throw error;
     if (!data || data.length === 0) return null;
     trackTelemetry(data);
+
+    const productMeta = (storeConfig && storeConfig.productMeta) || {};
 
     return data.map(p => {
       const rateKg = Number(p.rate_per_kg || 0);
       const p500Val = Number(p.p500 || 0);
       const p1kVal = Number(p.p1k || 0);
       const calculatedP250 = p.p250 ? Number(p.p250) : Math.round((rateKg || (p500Val * 2)) * 0.25);
+      const meta = productMeta[p.sku] || {};
+
+      const resolvedImages = normalizeProductImages(
+        p.image,
+        (Array.isArray(p.images) && p.images.length > 0) ? p.images : meta.images
+      );
+      const resolvedPrimaryImage = resolvedImages[0] || p.image || 'images/TheLadduStory_Logo.jpg';
+      const resolvedActive = p.is_active !== undefined && p.is_active !== null
+        ? Boolean(p.is_active)
+        : (meta.isActive !== undefined ? Boolean(meta.isActive) : true);
+
       return {
         id: p.id,
         sku: p.sku,
@@ -465,7 +567,9 @@ export const fetchProductsFromSupabase = async () => {
         tag: p.tag,
         desc: p.description,
         benefit: p.benefit,
-        image: p.image,
+        image: resolvedPrimaryImage,
+        images: resolvedImages.length > 0 ? resolvedImages : [resolvedPrimaryImage],
+        isActive: resolvedActive,
         stockStatus: p.stock_status,
         stockCount: Number(p.stock_count),
         isMunchy: !!p.is_munchy
@@ -478,37 +582,64 @@ export const fetchProductsFromSupabase = async () => {
 };
 
 /**
- * Upsert product in Supabase (Handles both stock updates and adding new items)
+ * Upsert product in Supabase (Handles active flag, prioritized images[], stock updates & new items)
  */
 export const upsertProductInSupabase = async (product) => {
   if (!supabaseInstance) return { success: false, reason: 'NOT_CONFIGURED' };
+  const orderedImages = normalizeProductImages(product.image, product.images);
+  const primaryImage = orderedImages[0] || product.image || 'images/products/RAGI-WALNUT.jpg';
+  const isActiveFlag = product.isActive !== false;
+
+  const basePayload = {
+    id: product.id || String(Date.now()),
+    sku: product.sku,
+    name: product.name,
+    category: product.category || 'LADDU',
+    rate_per_kg: product.ratePerKg || (product.p1k || 1200),
+    moq: product.moq || '500g',
+    opt1: product.opt1 || `${product.w1 || '500g'} (₹${product.p500 || 600})`,
+    opt2: product.opt2 || `${product.w2 || '1 Kg'} (₹${product.p1k || 1200})`,
+    p500: product.p500 || 600,
+    p1k: product.p1k || 1200,
+    w1: product.w1 || '500g',
+    w2: product.w2 || '1 Kg',
+    tag: product.tag || 'Artisanal Special',
+    description: product.desc || product.description || '',
+    benefit: product.benefit || '',
+    image: primaryImage,
+    stock_status: product.stockStatus || 'IN_STOCK',
+    stock_count: Number(product.stockCount ?? 50),
+    is_munchy: !!product.isMunchy,
+    updated_at: new Date().toISOString()
+  };
+
   try {
-    const { error } = await supabaseInstance
+    // Attempt extended columns first; fall back cleanly if remote table doesn't have is_active/images yet
+    let { error } = await supabaseInstance
       .from('products')
       .upsert({
-        id: product.id || String(Date.now()),
-        sku: product.sku,
-        name: product.name,
-        category: product.category || 'LADDU',
-        rate_per_kg: product.ratePerKg || (product.p1k || 1200),
-        moq: product.moq || '500g',
-        opt1: product.opt1 || `${product.w1 || '500g'} (₹${product.p500 || 600})`,
-        opt2: product.opt2 || `${product.w2 || '1 Kg'} (₹${product.p1k || 1200})`,
-        p500: product.p500 || 600,
-        p1k: product.p1k || 1200,
-        w1: product.w1 || '500g',
-        w2: product.w2 || '1 Kg',
-        tag: product.tag || 'Artisanal Special',
-        description: product.desc || product.description || '',
-        benefit: product.benefit || '',
-        image: product.image || 'images/products/RAGI-WALNUT.jpg',
-        stock_status: product.stockStatus || 'IN_STOCK',
-        stock_count: Number(product.stockCount ?? 50),
-        is_munchy: !!product.isMunchy,
-        updated_at: new Date().toISOString()
+        ...basePayload,
+        is_active: isActiveFlag,
+        images: orderedImages
       }, { onConflict: 'sku' });
 
-    if (error) throw error;
+    if (error) {
+      const retry = await supabaseInstance
+        .from('products')
+        .upsert(basePayload, { onConflict: 'sku' });
+      if (retry.error) throw retry.error;
+    }
+
+    // Always mirror active flag & multi-images into storeConfig so all devices sync cleanly
+    await saveStoreConfigToSupabase({
+      productMeta: {
+        [product.sku]: {
+          isActive: isActiveFlag,
+          images: orderedImages
+        }
+      }
+    });
+
     return { success: true };
   } catch (err) {
     console.error('[Supabase] upsertProduct error:', err);

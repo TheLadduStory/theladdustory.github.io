@@ -28,7 +28,11 @@ import {
   fetchReviewsFromSupabase,
   insertReviewToSupabase,
   insertCorporateLeadToSupabase,
-  fetchCorporateLeadsFromSupabase
+  fetchCorporateLeadsFromSupabase,
+  fetchStoreConfigFromSupabase,
+  saveStoreConfigToSupabase,
+  DEFAULT_PICKUP_SLOTS,
+  normalizeProductImages
 } from './services/supabaseClient';
 
 // OFFICIAL GOOGLE FORM CONFIGURATION (HEADLESS SYNC TO GOOGLE SHEETS)
@@ -402,6 +406,137 @@ export const getPorterDetails = (notes = '') => {
   return details;
 };
 
+// MULTI-IMAGE NORMALIZATION HELPER (Always returns deduplicated ordered array, #1 Primary first)
+export const getProductImages = (product) => {
+  if (!product) return ['images/TheLadduStory_Logo.jpg'];
+  const list = normalizeProductImages(product.image, product.images);
+  return list.length > 0 ? list : ['images/TheLadduStory_Logo.jpg'];
+};
+
+// SMART IMAGE COMPRESSION HELPER (Resizes high-res phone photos to crisp 800px Web/Mobile JPEG)
+export const compressImageFile = (file, maxDim = 800, quality = 0.82) => {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const dataUrl = ev.target.result;
+      const img = new Image();
+      img.onload = () => {
+        try {
+          let w = img.width;
+          let h = img.height;
+          if (w > maxDim || h > maxDim) {
+            if (w >= h) {
+              h = Math.round((h * maxDim) / w);
+              w = maxDim;
+            } else {
+              w = Math.round((w * maxDim) / h);
+              h = maxDim;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          const compressed = canvas.toDataURL('image/jpeg', quality);
+          resolve(compressed.length < dataUrl.length ? compressed : dataUrl);
+        } catch (err) {
+          resolve(dataUrl);
+        }
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+};
+
+// INTELLIGENT PICK-UP SLOT ENGINE
+export const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export const formatTime12h = (hhmm = '17:00') => {
+  const [hStr, mStr] = String(hhmm || '17:00').split(':');
+  const h = Number(hStr || 0);
+  const m = Number(mStr || 0);
+  const suffix = h >= 12 ? 'PM' : 'AM';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return m === 0 ? `${h12}:00 ${suffix}` : `${h12}:${String(m).padStart(2, '0')} ${suffix}`;
+};
+
+export const computeUpcomingPickupSlots = (slotsConfig = DEFAULT_PICKUP_SLOTS, now = new Date()) => {
+  const activeRules = (Array.isArray(slotsConfig) ? slotsConfig : DEFAULT_PICKUP_SLOTS).filter(s => s && s.active !== false);
+  const results = [];
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+
+  activeRules.forEach(slot => {
+    const [endH, endM] = String(slot.endTime || '21:00').split(':').map(Number);
+    const endMinutes = (endH || 21) * 60 + (endM || 0);
+    // Smart cutoff: stop offering same-day slot 15 mins before closing window
+    const cutoffMinutes = endMinutes - 15;
+
+    let targetDate = null;
+    let rolledOverFromToday = false;
+
+    if (slot.type === 'SPECIFIC_DATE' && slot.specificDate) {
+      const [y, mo, da] = slot.specificDate.split('-').map(Number);
+      if (y && mo && da) {
+        const spec = new Date(y, mo - 1, da);
+        if (spec > todayStart) {
+          targetDate = spec;
+        } else if (spec.getTime() === todayStart.getTime() && nowMinutes < cutoffMinutes) {
+          targetDate = spec;
+        }
+      }
+    } else {
+      const targetDow = Number(slot.dayOfWeek ?? 1);
+      let deltaDays = (targetDow - todayStart.getDay() + 7) % 7;
+      if (deltaDays === 0 && nowMinutes >= cutoffMinutes) {
+        deltaDays = 7;
+        rolledOverFromToday = true;
+      }
+      targetDate = new Date(todayStart);
+      targetDate.setDate(todayStart.getDate() + deltaDays);
+    }
+
+    if (!targetDate) return;
+
+    const diffDays = Math.round((targetDate.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24));
+    const dayShort = WEEKDAY_NAMES[targetDate.getDay()].slice(0, 3);
+    const dayFull = WEEKDAY_NAMES[targetDate.getDay()];
+    const dateLabel = `${dayShort}, ${targetDate.getDate()} ${SHORT_MONTHS[targetDate.getMonth()]}`;
+    const fullDateLabel = `${dayShort}, ${targetDate.getDate()} ${SHORT_MONTHS[targetDate.getMonth()]} ${targetDate.getFullYear()}`;
+    const prefix = diffDays === 0 ? 'Today • ' : (diffDays === 1 ? 'Tomorrow • ' : '');
+    const timeWindow = `${formatTime12h(slot.startTime)} – ${formatTime12h(slot.endTime)}`;
+    const fullSlotValue = `${fullDateLabel} (${timeWindow})`;
+
+    const [startH, startM] = String(slot.startTime || '17:00').split(':').map(Number);
+    const sortTs = targetDate.getTime() + ((startH || 0) * 60 + (startM || 0)) * 60000;
+
+    results.push({
+      slotId: slot.id,
+      type: slot.type || 'WEEKLY',
+      dayFull,
+      dateLabel,
+      fullDateLabel,
+      prefix,
+      isToday: diffDays === 0,
+      isTomorrow: diffDays === 1,
+      timeWindow,
+      label: slot.label || `${dayFull} Pickup`,
+      displayLabel: `${prefix}${dateLabel} • ${timeWindow}`,
+      fullSlotValue,
+      rolledOverFromToday,
+      sortTs
+    });
+  });
+
+  results.sort((a, b) => a.sortTs - b.sortTs);
+  return results;
+};
+
 
 // OFFICIAL CATALOG PRODUCT GALLERY IMAGES
 const CATALOG_GALLERY_IMAGES = [
@@ -472,9 +607,13 @@ export default function App() {
     }
   });
 
-  // Inventory Editing Modals
+  // Inventory Editing Modals, Active Flag Filter & Multi-Image State
   const [editingProduct, setEditingProduct] = useState(null);
   const [showAddProductModal, setShowAddProductModal] = useState(false);
+  const [inventoryFilter, setInventoryFilter] = useState('ALL'); // 'ALL' | 'ACTIVE' | 'INACTIVE' | 'LOW_OUT'
+  const [cardImageIndices, setCardImageIndices] = useState({});
+  const [lightboxState, setLightboxState] = useState(null); // { product, index }
+  const [newImageUrlInput, setNewImageUrlInput] = useState('');
   const [newProductForm, setNewProductForm] = useState({
     sku: '',
     name: '',
@@ -491,9 +630,34 @@ export default function App() {
     desc: 'Crafted with Desi Cow Ghee and Pure Jaggery',
     benefit: 'Healthy and wholesome nutrition',
     image: 'images/products/RAGI-WALNUT.jpg',
+    images: ['images/products/RAGI-WALNUT.jpg'],
+    isActive: true,
     stockStatus: 'IN_STOCK',
     stockCount: 50,
     isMunchy: false
+  });
+
+  // Intelligent Pick-up Slots State (Synced via Supabase Store Config & localStorage)
+  const [pickupSlots, setPickupSlots] = useState(() => {
+    try {
+      const saved = localStorage.getItem('tls_pickup_slots_db');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch (e) {}
+    return DEFAULT_PICKUP_SLOTS;
+  });
+  const [selectedPickupSlot, setSelectedPickupSlot] = useState('');
+  const [editingSlot, setEditingSlot] = useState(null);
+  const [newSlotForm, setNewSlotForm] = useState({
+    type: 'WEEKLY',
+    dayOfWeek: 5,
+    specificDate: '',
+    startTime: '17:00',
+    endTime: '21:00',
+    label: 'Special Fresh Batch',
+    active: true
   });
 
   // Customer Account Session (Verified against Supabase Primary DB)
@@ -918,11 +1082,18 @@ export default function App() {
         });
       }
 
-      // Products (Cached in localStorage)
+      // Products & Store Config (Active Flags, Multi-Images & Pickup Slots)
       fetchProductsFromSupabase().then(dbProducts => {
         if (dbProducts && dbProducts.length > 0) {
           setProducts(dbProducts);
           try { localStorage.setItem('tls_products_db', JSON.stringify(dbProducts)); } catch(e) {}
+        }
+      });
+
+      fetchStoreConfigFromSupabase().then(cfg => {
+        if (cfg && Array.isArray(cfg.pickupSlots) && cfg.pickupSlots.length > 0) {
+          setPickupSlots(cfg.pickupSlots);
+          try { localStorage.setItem('tls_pickup_slots_db', JSON.stringify(cfg.pickupSlots)); } catch(e) {}
         }
       });
 
@@ -968,13 +1139,26 @@ export default function App() {
         (prodPayload) => {
           if (prodPayload.eventType === 'UPDATE' && prodPayload.new) {
             const p = prodPayload.new;
-            setProducts(prev => prev.map(item => item.sku === p.sku ? {
-              ...item,
-              stockStatus: p.stock_status,
-              stockCount: Number(p.stock_count),
-              p500: Number(p.p500),
-              p1k: Number(p.p1k)
-            } : item));
+            setProducts(prev => prev.map(item => {
+              if (item.sku !== p.sku) return item;
+              const nextImages = (Array.isArray(p.images) && p.images.length > 0)
+                ? normalizeProductImages(p.image, p.images)
+                : normalizeProductImages(p.image || item.image, item.images);
+              return {
+                ...item,
+                name: p.name || item.name,
+                category: p.category || item.category,
+                moq: p.moq || item.moq,
+                ratePerKg: Number(p.rate_per_kg ?? item.ratePerKg),
+                stockStatus: p.stock_status,
+                stockCount: Number(p.stock_count),
+                p500: Number(p.p500),
+                p1k: Number(p.p1k),
+                image: nextImages[0] || p.image || item.image,
+                images: nextImages,
+                isActive: p.is_active !== undefined && p.is_active !== null ? Boolean(p.is_active) : item.isActive
+              };
+            }));
           } else if (prodPayload.eventType === 'INSERT' && prodPayload.new) {
             fetchProductsFromSupabase().then(latest => {
               if (latest) setProducts(latest);
@@ -982,6 +1166,30 @@ export default function App() {
           }
         },
         (custPayload) => {
+          const rec = custPayload.new || custPayload.old;
+          if (rec && rec.phone === '__TLS_STORE_CONFIG__' && custPayload.new && custPayload.new.address) {
+            try {
+              const cfg = JSON.parse(custPayload.new.address);
+              if (Array.isArray(cfg.pickupSlots) && cfg.pickupSlots.length > 0) {
+                setPickupSlots(cfg.pickupSlots);
+                localStorage.setItem('tls_pickup_slots_db', JSON.stringify(cfg.pickupSlots));
+              }
+              if (cfg.productMeta) {
+                setProducts(prev => prev.map(item => {
+                  const meta = cfg.productMeta[item.sku];
+                  if (!meta) return item;
+                  const nextImages = normalizeProductImages(item.image, meta.images);
+                  return {
+                    ...item,
+                    isActive: meta.isActive !== undefined ? Boolean(meta.isActive) : item.isActive,
+                    images: nextImages.length > 0 ? nextImages : item.images,
+                    image: nextImages[0] || item.image
+                  };
+                }));
+              }
+            } catch (e) {}
+            return;
+          }
           if (custPayload.eventType === 'DELETE' && custPayload.old) {
             const delPhone = custPayload.old.phone;
             setCustomerUser(curr => {
@@ -1057,6 +1265,11 @@ export default function App() {
                 if (prev.some(r => r.id === msg.review.id)) return prev;
                 return [msg.review, ...prev];
               });
+            } else if (msg.type === 'STORE_CONFIG_UPDATE' && Array.isArray(msg.pickupSlots)) {
+              setPickupSlots(msg.pickupSlots);
+              try { localStorage.setItem('tls_pickup_slots_db', JSON.stringify(msg.pickupSlots)); } catch(e) {}
+            } else if (msg.type === 'PRODUCT_UPDATE' && msg.product) {
+              setProducts(prev => prev.map(item => item.sku === msg.product.sku ? msg.product : item));
             }
           }
         } catch(err) {}
@@ -1400,6 +1613,58 @@ export default function App() {
     setAddedToast(`${product.name} (${cleanWeight}) added!`);
     setTimeout(() => setAddedToast(''), 1800);
   };
+
+  // Staff / Admin Active Visibility & Multi-Image & MOQ Management
+  const toggleProductActive = async (sku) => {
+    let targetProduct = null;
+    const updated = products.map(p => {
+      if (p.sku === sku) {
+        const nextActive = p.isActive === false ? true : false;
+        targetProduct = { ...p, isActive: nextActive };
+        return targetProduct;
+      }
+      return p;
+    });
+    setProducts(updated);
+    try { localStorage.setItem('tls_products_db', JSON.stringify(updated)); } catch (e) {}
+    if (targetProduct) {
+      await upsertProductInSupabase(targetProduct);
+      fetch(REALTIME_TOPIC_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'PRODUCT_UPDATE', product: targetProduct, timestamp: new Date().toISOString() })
+      }).catch(() => {});
+    }
+  };
+
+  // Persist Pickup Slots to localStorage, Supabase Store Config & Realtime SSE
+  const savePickupSlots = async (nextSlots) => {
+    setPickupSlots(nextSlots);
+    try { localStorage.setItem('tls_pickup_slots_db', JSON.stringify(nextSlots)); } catch (e) {}
+    await saveStoreConfigToSupabase({ pickupSlots: nextSlots });
+    fetch(REALTIME_TOPIC_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'STORE_CONFIG_UPDATE', pickupSlots: nextSlots, timestamp: new Date().toISOString() })
+    }).catch(() => {});
+    setIsCloudSynced(true);
+    setLastSyncTime(new Date().toLocaleTimeString());
+  };
+
+  // Computed Customer-Facing Active Products & Intelligent Upcoming Pickup Slots
+  const activeStoreProducts = products.filter(p => p.isActive !== false);
+  const upcomingPickupSlots = computeUpcomingPickupSlots(pickupSlots);
+
+  useEffect(() => {
+    if (upcomingPickupSlots.length > 0) {
+      const stillValid = upcomingPickupSlots.some(s => s.fullSlotValue === selectedPickupSlot);
+      if (!selectedPickupSlot || !stillValid) {
+        setSelectedPickupSlot(upcomingPickupSlots[0].fullSlotValue);
+      }
+    } else {
+      setSelectedPickupSlot('');
+    }
+  }, [pickupSlots]);
 
   // Staff / Admin MOQ Management
   const updateProductMoq = (sku, newMoq) => {
@@ -1953,6 +2218,9 @@ export default function App() {
       alert('Please provide your complete Delivery Address for Doorstep Delivery.');
       return;
     }
+    if (fulfillmentType === 'PICKUP' && upcomingPickupSlots.length > 0 && !selectedPickupSlot) {
+      setSelectedPickupSlot(upcomingPickupSlots[0].fullSlotValue);
+    }
 
     // Open Confirmation Modal to ask if customer wants to add more items
     setShowConfirmOrderModal(true);
@@ -1969,6 +2237,9 @@ export default function App() {
 
     const isPorter = fulfillmentType === 'PORTER';
     const note = cleanPickupNote(custAddress);
+    const chosenSlot = fulfillmentType === 'PICKUP'
+      ? (selectedPickupSlot || (upcomingPickupSlots[0] ? upcomingPickupSlots[0].fullSlotValue : ''))
+      : '';
     const pickupLoc = 'Self-Pickup: @15101, Tower-15, Prestige Tranquility, Budigere Cross, BLR - 560049; Contact - 9343207515';
     const resolvedAddress = isPorter
       ? `${custAddress.trim()} [DELIVERY VIA PORTER (PAID)]`
@@ -1983,6 +2254,7 @@ export default function App() {
         ? `${trafficSource}_${isPorter ? 'PORTER' : (fulfillmentType === 'PICKUP' ? 'PICKUP' : 'STORE')}`
         : (isPorter ? 'DOORSTEP_PORTER' : (fulfillmentType === 'PICKUP' ? 'STORE_PICKUP' : 'ONLINE_STORE')),
       fulfillmentType: isPorter ? 'PORTER' : fulfillmentType,
+      pickupSlot: chosenSlot,
       name: custName.trim(),
       phone: cleanPhone,
       address: resolvedAddress,
@@ -2189,6 +2461,11 @@ export default function App() {
       if (dbOrders) setOrders(dbOrders);
       const dbProducts = await fetchProductsFromSupabase();
       if (dbProducts) setProducts(dbProducts);
+      const cfg = await fetchStoreConfigFromSupabase();
+      if (cfg && Array.isArray(cfg.pickupSlots) && cfg.pickupSlots.length > 0) {
+        setPickupSlots(cfg.pickupSlots);
+        try { localStorage.setItem('tls_pickup_slots_db', JSON.stringify(cfg.pickupSlots)); } catch (e) {}
+      }
       setIsCloudSynced(true);
       setLastSyncTime(new Date().toLocaleTimeString());
       alert(`✓ Refreshed! Synced ${dbOrders ? dbOrders.length : 0} live orders and ${dbProducts ? dbProducts.length : 0} products directly from Supabase Primary Database.`);
@@ -2201,15 +2478,27 @@ export default function App() {
   const handleSaveProductEdit = async (e) => {
     e.preventDefault();
     if (!editingProduct) return;
-    const updated = products.map(p => p.sku === editingProduct.sku ? editingProduct : p);
+    const normalizedImgs = getProductImages(editingProduct);
+    const finalizedProduct = {
+      ...editingProduct,
+      images: normalizedImgs,
+      image: normalizedImgs[0] || editingProduct.image || 'images/TheLadduStory_Logo.jpg',
+      isActive: editingProduct.isActive !== false
+    };
+    const updated = products.map(p => p.sku === finalizedProduct.sku ? finalizedProduct : p);
     setProducts(updated);
     try {
       localStorage.setItem('tls_products_db', JSON.stringify(updated));
     } catch (e) {}
-    await upsertProductInSupabase(editingProduct);
+    await upsertProductInSupabase(finalizedProduct);
+    fetch(REALTIME_TOPIC_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'PRODUCT_UPDATE', product: finalizedProduct, timestamp: new Date().toISOString() })
+    }).catch(() => {});
     await syncWithCloud(orders, updated);
     setEditingProduct(null);
-    alert(`✓ Successfully updated ${editingProduct.name} in Catalog & Supabase!`);
+    alert(`✓ Successfully updated ${finalizedProduct.name} in Catalog & Supabase!`);
   };
 
   // Add new product (Inventory Manager)
@@ -2219,8 +2508,12 @@ export default function App() {
       alert('Please provide SKU and Product Name.');
       return;
     }
+    const normalizedImgs = getProductImages(newProductForm);
     const createdItem = {
       ...newProductForm,
+      images: normalizedImgs,
+      image: normalizedImgs[0] || newProductForm.image || 'images/TheLadduStory_Logo.jpg',
+      isActive: newProductForm.isActive !== false,
       id: String(products.length + 1).padStart(2, '0')
     };
     const updated = [...products, createdItem];
@@ -2287,6 +2580,334 @@ export default function App() {
       case 'DELIVERED': return 5;
       default: return 1;
     }
+  };
+
+  // Shared Helper UI: Staff Active Visibility Flag & Intelligent Multi-Image Prioritizer
+  const renderProductMediaAndVisibilitySection = (prodObj, setProdObj, fileInputId) => {
+    const imgs = getProductImages(prodObj);
+    const isAct = prodObj.isActive !== false;
+
+    const applyImages = (nextList) => {
+      const cleaned = nextList.filter(x => typeof x === 'string' && x.trim());
+      const finalImgs = cleaned.length > 0 ? cleaned : ['images/TheLadduStory_Logo.jpg'];
+      setProdObj({ ...prodObj, images: finalImgs, image: finalImgs[0] });
+    };
+
+    const movePriority = (idx, dir) => {
+      const target = idx + dir;
+      if (target < 0 || target >= imgs.length) return;
+      const copy = [...imgs];
+      const [moved] = copy.splice(idx, 1);
+      copy.splice(target, 0, moved);
+      applyImages(copy);
+    };
+
+    const makePrimary = (idx) => {
+      if (idx <= 0 || idx >= imgs.length) return;
+      const copy = [...imgs];
+      const [picked] = copy.splice(idx, 1);
+      copy.unshift(picked);
+      applyImages(copy);
+    };
+
+    const removeImageAt = (idx) => {
+      if (imgs.length <= 1) {
+        alert('At least 1 primary image is required. Add another photo first before removing this one.');
+        return;
+      }
+      const copy = imgs.filter((_, i) => i !== idx);
+      applyImages(copy);
+    };
+
+    const addImageUrl = (rawUrl) => {
+      const cleanUrl = (rawUrl || '').trim();
+      if (!cleanUrl) return;
+      if (imgs.includes(cleanUrl)) {
+        // Smart intelligence: if already present, promote/highlight or notify
+        const existingIdx = imgs.indexOf(cleanUrl);
+        if (existingIdx > 0) makePrimary(existingIdx);
+        return;
+      }
+      // Replace default logo placeholder automatically when adding first real image
+      const baseList = (imgs.length === 1 && imgs[0] === 'images/TheLadduStory_Logo.jpg') ? [] : imgs;
+      applyImages([...baseList, cleanUrl]);
+    };
+
+    return (
+      <div>
+        {/* STOREFRONT ACTIVE / INACTIVE VISIBILITY FLAG */}
+        <div style={{
+          marginBottom: '14px',
+          padding: '12px 14px',
+          borderRadius: '12px',
+          border: isAct ? '1.5px solid #86EFAC' : '1.5px solid #FCA5A5',
+          background: isAct ? '#F0FDF4' : '#FEF2F2',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: '12px',
+          flexWrap: 'wrap'
+        }}>
+          <div>
+            <div style={{ fontSize: '0.8rem', fontWeight: '800', color: isAct ? '#166534' : '#991B1B' }}>
+              {isAct ? '🟢 ACTIVE ON CUSTOMER WEBSITE' : '⛔ INACTIVE — HIDDEN FROM CUSTOMERS'}
+            </div>
+            <div style={{ fontSize: '0.73rem', color: isAct ? '#15803D' : '#B91C1C', marginTop: '2px' }}>
+              {isAct
+                ? 'Customers can browse & order this SKU on the live storefront.'
+                : 'This SKU stays saved in Staff Inventory but is completely hidden from customers.'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setProdObj({ ...prodObj, isActive: !isAct })}
+            style={{
+              background: isAct ? '#991B1B' : '#059669',
+              color: '#fff',
+              border: 'none',
+              padding: '8px 14px',
+              borderRadius: '8px',
+              fontWeight: '800',
+              fontSize: '0.76rem',
+              cursor: 'pointer',
+              whiteSpace: 'nowrap'
+            }}
+          >
+            {isAct ? 'Hide from Store (Set Inactive)' : '✓ Activate on Storefront'}
+          </button>
+        </div>
+
+        {/* MULTI-IMAGE UPLOAD & PRIORITY QUEUE */}
+        <div style={{ marginBottom: '16px', background: '#FAF6F0', padding: '14px', borderRadius: '14px', border: '1.5px solid #FDE68A' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '6px' }}>
+            <label style={{ fontSize: '0.78rem', fontWeight: '800', color: '#4A121E' }}>
+              📷 PRODUCT GALLERY & PRIORITY ORDER ({imgs.length} {imgs.length === 1 ? 'Image' : 'Images'})
+            </label>
+            <span style={{ fontSize: '0.7rem', color: '#92400E', fontWeight: '700' }}>
+              #1 = Cover Photo • #2, #3... = Customer Swipe Gallery
+            </span>
+          </div>
+
+          {/* Prioritized Image Queue Cards */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(128px, 1fr))', gap: '10px', marginBottom: '12px' }}>
+            {imgs.map((imgSrc, idx) => (
+              <div
+                key={`${imgSrc.slice(0, 40)}-${idx}`}
+                style={{
+                  background: '#FFFFFF',
+                  borderRadius: '10px',
+                  border: idx === 0 ? '2px solid #B45309' : '1px solid #CBD5E1',
+                  padding: '6px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '6px',
+                  position: 'relative',
+                  boxShadow: idx === 0 ? '0 3px 10px rgba(180, 83, 9, 0.18)' : 'none'
+                }}
+              >
+                <div style={{
+                  position: 'absolute',
+                  top: '10px',
+                  left: '10px',
+                  background: idx === 0 ? '#4A121E' : 'rgba(15, 23, 42, 0.8)',
+                  color: idx === 0 ? '#FDE68A' : '#FFFFFF',
+                  padding: '2px 7px',
+                  borderRadius: '6px',
+                  fontSize: '0.68rem',
+                  fontWeight: '800',
+                  zIndex: 2
+                }}>
+                  {idx === 0 ? '★ #1 PRIMARY' : `#${idx + 1}`}
+                </div>
+                <div style={{ width: '100%', height: '82px', borderRadius: '6px', overflow: 'hidden', background: '#FFF8F0' }}>
+                  <img
+                    src={imgSrc}
+                    alt={`${prodObj.name || 'Product'} #${idx + 1}`}
+                    style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                    onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
+                  />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' }}>
+                  <button
+                    type="button"
+                    disabled={idx === 0}
+                    onClick={() => movePriority(idx, -1)}
+                    title="Move earlier in priority"
+                    style={{ flex: 1, background: idx === 0 ? '#F1F5F9' : '#FAF6F0', border: '1px solid #CBD5E1', borderRadius: '4px', padding: '3px', fontSize: '0.72rem', fontWeight: '800', cursor: idx === 0 ? 'not-allowed' : 'pointer', color: idx === 0 ? '#94A3B8' : '#4A121E' }}
+                  >
+                    ◀
+                  </button>
+                  <button
+                    type="button"
+                    disabled={idx === imgs.length - 1}
+                    onClick={() => movePriority(idx, 1)}
+                    title="Move later in priority"
+                    style={{ flex: 1, background: idx === imgs.length - 1 ? '#F1F5F9' : '#FAF6F0', border: '1px solid #CBD5E1', borderRadius: '4px', padding: '3px', fontSize: '0.72rem', fontWeight: '800', cursor: idx === imgs.length - 1 ? 'not-allowed' : 'pointer', color: idx === imgs.length - 1 ? '#94A3B8' : '#4A121E' }}
+                  >
+                    ▶
+                  </button>
+                  {idx > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => makePrimary(idx)}
+                      title="Make #1 Cover Image"
+                      style={{ background: '#FEF3C7', border: '1px solid #F59E0B', color: '#92400E', borderRadius: '4px', padding: '3px 6px', fontSize: '0.7rem', fontWeight: '800', cursor: 'pointer' }}
+                    >
+                      ★#1
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => removeImageAt(idx)}
+                    title="Remove image"
+                    style={{ background: '#FEE2E2', border: '1px solid #FCA5A5', color: '#991B1B', borderRadius: '4px', padding: '3px 6px', fontSize: '0.7rem', fontWeight: '800', cursor: 'pointer' }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Multi-file Smart Upload + Catalog Gallery Toggle */}
+          <input
+            type="file"
+            id={fileInputId}
+            accept="image/*"
+            multiple
+            style={{ display: 'none' }}
+            onChange={async (e) => {
+              const files = Array.from(e.target.files || []);
+              if (files.length === 0) return;
+              const compressedList = [];
+              for (const f of files) {
+                const cUrl = await compressImageFile(f, 800, 0.82);
+                if (cUrl) compressedList.push(cUrl);
+              }
+              const baseList = (imgs.length === 1 && imgs[0] === 'images/TheLadduStory_Logo.jpg') ? [] : imgs;
+              const merged = [...baseList];
+              compressedList.forEach(c => { if (!merged.includes(c)) merged.push(c); });
+              applyImages(merged);
+              e.target.value = '';
+            }}
+          />
+
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+            <button
+              type="button"
+              onClick={() => document.getElementById(fileInputId)?.click()}
+              style={{
+                background: '#4A121E',
+                color: '#fff',
+                border: 'none',
+                padding: '8px 14px',
+                borderRadius: '8px',
+                fontWeight: '800',
+                fontSize: '0.78rem',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                boxShadow: '0 2px 6px rgba(74, 18, 30, 0.25)'
+              }}
+            >
+              📁 + Add Photos from Folder (Multi-Select)
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowGalleryDrawer(!showGalleryDrawer)}
+              style={{
+                background: '#fff',
+                color: '#4A121E',
+                border: '1.5px solid #B45309',
+                padding: '8px 12px',
+                borderRadius: '8px',
+                fontWeight: '800',
+                fontSize: '0.78rem',
+                cursor: 'pointer'
+              }}
+            >
+              🖼️ {showGalleryDrawer ? 'Hide Catalog Photos' : '+ Pick from Catalog Photos'}
+            </button>
+          </div>
+
+          {/* Add by URL / Path */}
+          <div style={{ display: 'flex', gap: '6px' }}>
+            <input
+              type="text"
+              placeholder="Or paste image URL / path (e.g. images/products/DATES-POPS.jpg)"
+              value={newImageUrlInput}
+              onChange={e => setNewImageUrlInput(e.target.value)}
+              style={{ flex: 1, boxSizing: 'border-box', padding: '7px 10px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.78rem' }}
+            />
+            <button
+              type="button"
+              onClick={() => {
+                if (newImageUrlInput.trim()) {
+                  addImageUrl(newImageUrlInput);
+                  setNewImageUrlInput('');
+                }
+              }}
+              style={{ background: '#059669', color: '#fff', border: 'none', padding: '7px 12px', borderRadius: '6px', fontWeight: '800', fontSize: '0.76rem', cursor: 'pointer', whiteSpace: 'nowrap' }}
+            >
+              + Add URL
+            </button>
+          </div>
+
+          {/* EXPANDABLE CATALOG GALLERY PICKER (Multi-select with Priority Badge) */}
+          {showGalleryDrawer && (
+            <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed #CBD5E1' }}>
+              <div style={{ fontSize: '0.72rem', fontWeight: '800', color: '#475569', marginBottom: '8px' }}>
+                CLICK PHOTOS TO ADD TO GALLERY (ALREADY SELECTED SHOW PRIORITY #):
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', maxHeight: '165px', overflowY: 'auto', padding: '4px' }}>
+                {CATALOG_GALLERY_IMAGES.map(item => {
+                  const posIdx = imgs.indexOf(item.file);
+                  const isAdded = posIdx !== -1;
+                  return (
+                    <div
+                      key={item.file}
+                      onClick={() => {
+                        if (isAdded) {
+                          if (imgs.length > 1) removeImageAt(posIdx);
+                        } else {
+                          addImageUrl(item.file);
+                        }
+                      }}
+                      style={{
+                        position: 'relative',
+                        background: isAdded ? '#FEF3C7' : '#fff',
+                        border: isAdded ? '2px solid #B45309' : '1px solid #E2E8F0',
+                        borderRadius: '8px',
+                        padding: '4px',
+                        cursor: 'pointer',
+                        textAlign: 'center'
+                      }}
+                    >
+                      {isAdded && (
+                        <span style={{ position: 'absolute', top: '6px', right: '6px', background: '#4A121E', color: '#FDE68A', fontSize: '0.62rem', fontWeight: '800', padding: '1px 5px', borderRadius: '4px' }}>
+                          #{posIdx + 1}
+                        </span>
+                      )}
+                      <img
+                        src={item.file}
+                        alt={item.name}
+                        style={{ width: '100%', height: '48px', objectFit: 'cover', borderRadius: '4px' }}
+                        onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
+                      />
+                      <div style={{ fontSize: '0.68rem', fontWeight: '700', color: '#1E293B', marginTop: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {item.name}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
   };
 
   // Staff Search & Filter
@@ -2533,6 +3154,60 @@ export default function App() {
                 <div style={{ fontWeight: '600' }}>@15101, Tower-15, Prestige Tranquility, Budigere Cross, BLR - 560049</div>
                 <div style={{ marginTop: '4px', color: '#1E3A8A' }}>
                   📞 <b>Pickup Contact:</b> <a href="tel:9343207515" style={{ color: '#1D4ED8', fontWeight: '800', textDecoration: 'none' }}>9343207515</a>
+                </div>
+
+                {/* INTELLIGENT PICK-UP SLOT SELECTOR */}
+                <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed #93C5FD' }}>
+                  <div style={{ fontWeight: '800', color: '#4A121E', fontSize: '0.78rem', marginBottom: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>🕒 SELECT PICK-UP SLOT:</span>
+                    <span style={{ fontSize: '0.68rem', color: '#059669', fontWeight: '800' }}>Auto-scheduled fresh batch</span>
+                  </div>
+                  {upcomingPickupSlots.length === 0 ? (
+                    <div style={{ fontSize: '0.76rem', color: '#92400E', background: '#FEF3C7', padding: '8px 10px', borderRadius: '6px' }}>
+                      Pickup schedule flexible — please enter your preferred pickup date/time in the note below.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      {upcomingPickupSlots.map(slot => {
+                        const isSelected = (selectedPickupSlot || upcomingPickupSlots[0]?.fullSlotValue) === slot.fullSlotValue;
+                        return (
+                          <button
+                            key={slot.slotId}
+                            type="button"
+                            onClick={() => setSelectedPickupSlot(slot.fullSlotValue)}
+                            style={{
+                              width: '100%',
+                              textAlign: 'left',
+                              padding: '8px 10px',
+                              borderRadius: '8px',
+                              border: isSelected ? '2px solid #059669' : '1px solid #BFDBFE',
+                              background: isSelected ? '#ECFDF5' : '#FFFFFF',
+                              color: isSelected ? '#065F46' : '#1E3A8A',
+                              cursor: 'pointer',
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: '8px'
+                            }}
+                          >
+                            <div>
+                              <div style={{ fontWeight: '800', fontSize: '0.8rem' }}>
+                                {isSelected ? '✓ ' : ''}{slot.displayLabel}
+                              </div>
+                              <div style={{ fontSize: '0.7rem', color: isSelected ? '#047857' : '#64748B', marginTop: '1px' }}>
+                                {slot.label}{slot.rolledOverFromToday ? ' • Today closed — next week slot selected' : ''}
+                              </div>
+                            </div>
+                            {slot.isToday && (
+                              <span style={{ background: '#DEF7EC', color: '#03543F', padding: '2px 7px', borderRadius: '10px', fontSize: '0.66rem', fontWeight: '800', whiteSpace: 'nowrap' }}>
+                                TODAY
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -2865,19 +3540,23 @@ export default function App() {
               {/* Products Section Header */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
                 <h3 style={{ fontSize: '1.3rem', fontWeight: '800', color: '#4A121E', margin: 0 }}>
-                  Signature Laddus & Savory Munchies ({products.length} Varieties)
+                  Signature Laddus & Savory Munchies ({activeStoreProducts.length} Varieties)
                 </h3>
                 <span style={{ fontSize: '0.8rem', color: '#64748B' }}>Freshly roasted to order</span>
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '20px' }}>
-                {products.map(product => {
+                {activeStoreProducts.map(product => {
                   const options = getProductWeightOptions(product);
                   const currentKey = getWeight(product.sku, product);
                   const currentOpt = options.find(o => o.key === currentKey) || options[0];
                   const price = currentOpt ? currentOpt.price : product.p500;
                   const isOutOfStock = product.stockStatus === 'OUT_OF_STOCK';
                   const isHighlighted = highlightedSku && (highlightedSku === product.sku || highlightedSku === product.id);
+                  const prodImages = getProductImages(product);
+                  const rawImgIdx = cardImageIndices[product.sku] || 0;
+                  const activeImgIdx = rawImgIdx < prodImages.length ? rawImgIdx : 0;
+                  const activeImgSrc = prodImages[activeImgIdx] || product.image;
                   
                   return (
                     <div 
@@ -2900,12 +3579,16 @@ export default function App() {
                           ★ Featured from Social Media
                         </div>
                       )}
-                      {/* Product Image */}
-                      <div style={{ position: 'relative', height: '180px', background: '#FFF8F0', overflow: 'hidden' }}>
+                      {/* Product Multi-Image Gallery */}
+                      <div
+                        style={{ position: 'relative', height: '195px', background: '#FFF8F0', overflow: 'hidden', cursor: 'pointer' }}
+                        onClick={() => setLightboxState({ product, index: activeImgIdx })}
+                        title="Click to zoom & view all product photos"
+                      >
                         <img 
-                          src={product.image} 
-                          alt={product.name} 
-                          style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                          src={activeImgSrc} 
+                          alt={`${product.name} (${activeImgIdx + 1}/${prodImages.length})`} 
+                          style={{ width: '100%', height: '100%', objectFit: 'cover', transition: 'opacity 0.2s ease' }}
                           onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
                         />
                         <span style={{ 
@@ -2936,6 +3619,128 @@ export default function App() {
                           }}>
                             OUT OF STOCK
                           </span>
+                        )}
+
+                        {prodImages.length > 1 && (
+                          <>
+                            <span style={{
+                              position: 'absolute',
+                              top: isOutOfStock ? '42px' : '12px',
+                              right: '12px',
+                              background: 'rgba(15, 23, 42, 0.72)',
+                              color: '#FDE68A',
+                              padding: '3px 8px',
+                              borderRadius: '10px',
+                              fontSize: '0.68rem',
+                              fontWeight: '800'
+                            }}>
+                              📷 {activeImgIdx + 1}/{prodImages.length}
+                            </span>
+
+                            <button
+                              type="button"
+                              aria-label="Previous photo"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setCardImageIndices(prev => ({
+                                  ...prev,
+                                  [product.sku]: (activeImgIdx - 1 + prodImages.length) % prodImages.length
+                                }));
+                              }}
+                              style={{
+                                position: 'absolute',
+                                left: '8px',
+                                top: '50%',
+                                transform: 'translateY(-50%)',
+                                width: '28px',
+                                height: '28px',
+                                borderRadius: '50%',
+                                border: 'none',
+                                background: 'rgba(255,255,255,0.88)',
+                                color: '#4A121E',
+                                fontWeight: '900',
+                                fontSize: '1rem',
+                                cursor: 'pointer',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                boxShadow: '0 2px 6px rgba(0,0,0,0.2)'
+                              }}
+                            >
+                              ‹
+                            </button>
+
+                            <button
+                              type="button"
+                              aria-label="Next photo"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setCardImageIndices(prev => ({
+                                  ...prev,
+                                  [product.sku]: (activeImgIdx + 1) % prodImages.length
+                                }));
+                              }}
+                              style={{
+                                position: 'absolute',
+                                right: '8px',
+                                top: '50%',
+                                transform: 'translateY(-50%)',
+                                width: '28px',
+                                height: '28px',
+                                borderRadius: '50%',
+                                border: 'none',
+                                background: 'rgba(255,255,255,0.88)',
+                                color: '#4A121E',
+                                fontWeight: '900',
+                                fontSize: '1rem',
+                                cursor: 'pointer',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                boxShadow: '0 2px 6px rgba(0,0,0,0.2)'
+                              }}
+                            >
+                              ›
+                            </button>
+
+                            {/* Clickable Miniature Photo Strip */}
+                            <div
+                              onClick={e => e.stopPropagation()}
+                              style={{
+                                position: 'absolute',
+                                bottom: '8px',
+                                left: '50%',
+                                transform: 'translateX(-50%)',
+                                display: 'flex',
+                                gap: '5px',
+                                background: 'rgba(15, 23, 42, 0.55)',
+                                padding: '4px 6px',
+                                borderRadius: '10px',
+                                backdropFilter: 'blur(3px)'
+                              }}
+                            >
+                              {prodImages.map((thumb, tIdx) => (
+                                <button
+                                  key={tIdx}
+                                  type="button"
+                                  onClick={() => setCardImageIndices(prev => ({ ...prev, [product.sku]: tIdx }))}
+                                  style={{
+                                    width: '28px',
+                                    height: '28px',
+                                    padding: 0,
+                                    borderRadius: '6px',
+                                    overflow: 'hidden',
+                                    border: activeImgIdx === tIdx ? '2px solid #FDE68A' : '1px solid rgba(255,255,255,0.45)',
+                                    cursor: 'pointer',
+                                    background: '#fff',
+                                    opacity: activeImgIdx === tIdx ? 1 : 0.78
+                                  }}
+                                >
+                                  <img src={thumb} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                                </button>
+                              ))}
+                            </div>
+                          </>
                         )}
                       </div>
 
@@ -3168,7 +3973,7 @@ export default function App() {
                         return (
                           <div key={o.orderId} style={{ background: '#fff', borderRadius: '16px', border: '1px solid #E2E8F0', padding: '22px', boxShadow: '0 4px 15px rgba(0,0,0,0.03)' }}>
                             
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '8px' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
                               <div>
                                 <span style={{ fontWeight: '800', color: '#4A121E', fontSize: '1.1rem' }}>{o.orderId}</span>
                                 <span style={{ fontSize: '0.8rem', color: '#64748B', marginLeft: '10px' }}>{o.time}</span>
@@ -3184,6 +3989,11 @@ export default function App() {
                                 {o.status === 'PREPARING' ? '⏳ Preparing in Cow Ghee' : (o.status === 'READY FOR PICKUP' ? '🛍️ Ready for Pickup' : (o.status === 'PACKED' ? '📦 Box Packed' : (o.status === 'RECEIVED' ? '🟡 Order Received' : o.status)))}
                               </span>
                             </div>
+                            {o.pickupSlot && (
+                              <div style={{ marginBottom: '12px', background: '#ECFDF5', border: '1px solid #86EFAC', color: '#065F46', padding: '6px 12px', borderRadius: '8px', fontSize: '0.8rem', fontWeight: '800', display: 'inline-block' }}>
+                                🕒 Scheduled Pick-up Slot: {o.pickupSlot}
+                              </div>
+                            )}
 
                             {/* Live Step Progress Indicator */}
                             <div style={{ background: '#FAF6F0', padding: '16px', borderRadius: '12px', marginBottom: '16px', border: '1px solid #F1F5F9' }}>
@@ -3651,6 +4461,21 @@ export default function App() {
               </div>
               <div>
                 <button
+                  onClick={() => setAdminSection('slots')}
+                  style={{
+                    background: adminSection === 'slots' ? '#4A121E' : '#F1F5F9',
+                    color: adminSection === 'slots' ? '#fff' : '#475569',
+                    border: 'none',
+                    padding: '9px 16px',
+                    borderRadius: '8px',
+                    fontWeight: '800',
+                    fontSize: '0.88rem',
+                    cursor: 'pointer'
+                  }}
+                >
+                  🕒 Pickup Slots ({pickupSlots.filter(s => s.active !== false).length})
+                </button>
+                <button
                   onClick={() => setAdminSection('social')}
                   style={{
                     background: adminSection === 'social' ? '#FDE68A' : '#FAF6F0',
@@ -3764,6 +4589,21 @@ export default function App() {
                   }}
                 >
                   💼 Corporate Leads ({corporateLeads.length})
+                </button>
+                <button
+                  onClick={() => setAdminSection('slots')}
+                  style={{
+                    background: adminSection === 'slots' ? '#4A121E' : '#F1F5F9',
+                    color: adminSection === 'slots' ? '#fff' : '#475569',
+                    border: 'none',
+                    padding: '9px 16px',
+                    borderRadius: '8px',
+                    fontWeight: '800',
+                    fontSize: '0.88rem',
+                    cursor: 'pointer'
+                  }}
+                >
+                  🕒 Pickup Slots ({pickupSlots.filter(s => s.active !== false).length})
                 </button>
                 <button
                   onClick={() => setAdminSection('social')}
@@ -4221,6 +5061,11 @@ export default function App() {
                                 <div style={{ fontSize: '0.78rem', color: '#64748B', marginTop: '4px' }}>
                                   📍 {o.address}
                                 </div>
+                                {o.pickupSlot && (
+                                  <div style={{ marginTop: '6px', display: 'inline-block', background: '#ECFDF5', border: '1px solid #86EFAC', color: '#065F46', padding: '3px 9px', borderRadius: '8px', fontSize: '0.74rem', fontWeight: '800' }}>
+                                    🕒 Pickup Slot: {o.pickupSlot}
+                                  </div>
+                                )}
                               </div>
 
                               <div style={{ background: '#FAF6F0', padding: '10px 12px', borderRadius: '10px', marginBottom: '14px', border: '1px solid #F1F5F9' }}>
@@ -4435,10 +5280,10 @@ export default function App() {
                                 const porter = getPorterDetails(o.notes);
 
                                 // 1. Order Confirmation Message
-                                const waReceiptText = `Namaste ${patronName}! 🙏\n\nThank you for choosing *The Laddu Story*.\n\n📦 *Order ID:* ${o.orderId}\n🥣 *Items:* ${o.items?.map(it => `${it.qty}x ${it.name} (${it.packLabel || it.weight || 'pack'})`).join(', ')}\n💰 *Total:* ₹${Number(o.total || 0).toLocaleString('en-IN')}\n💳 *Payment:* ${o.paymentStatus === 'PAID' ? 'Paid via UPI ✅' : 'Pending (Cash / Pay on Pickup)'}\n📍 *Fulfillment:* ${isOrderPickup ? 'Self-Pickup at Bangalore Kitchen (@15101 Tower-15, Prestige Tranquility)' : 'Doorstep Delivery via Porter'}\n\nOur kitchen has started handcrafting your laddus with 100% Pure Desi Cow Ghee. We will notify you once packed!`;
+                                const waReceiptText = `Namaste ${patronName}! 🙏\n\nThank you for choosing *The Laddu Story*.\n\n📦 *Order ID:* ${o.orderId}\n🥣 *Items:* ${o.items?.map(it => `${it.qty}x ${it.name} (${it.packLabel || it.weight || 'pack'})`).join(', ')}\n💰 *Total:* ₹${Number(o.total || 0).toLocaleString('en-IN')}\n💳 *Payment:* ${o.paymentStatus === 'PAID' ? 'Paid via UPI ✅' : 'Pending (Cash / Pay on Pickup)'}\n📍 *Fulfillment:* ${isOrderPickup ? 'Self-Pickup at Bangalore Kitchen (@15101 Tower-15, Prestige Tranquility)' : 'Doorstep Delivery via Porter'}${o.pickupSlot ? `\n🕒 *Pickup Slot:* ${o.pickupSlot}` : ''}\n\nOur kitchen has started handcrafting your laddus with 100% Pure Desi Cow Ghee. We will notify you once packed!`;
 
                                 // 2. Kitchen Ready Alert
-                                const waReadyText = `Namaste ${patronName}! 🥣✨\n\nYour artisanal order *#${o.orderId}* is freshly prepared and packed at *The Laddu Story* Bangalore kitchen!\n\n${isOrderPickup ? '📍 Your box is ready for pickup at @15101, Tower-15, Prestige Tranquility, Budigere Cross. (Contact: 9343207515)' : '🚚 Our team is assigning your Porter driver now.'}\n\nThank you for choosing pure cow ghee & unrefined jaggery goodness!`;
+                                const waReadyText = `Namaste ${patronName}! 🥣✨\n\nYour artisanal order *#${o.orderId}* is freshly prepared and packed at *The Laddu Story* Bangalore kitchen!\n\n${isOrderPickup ? `📍 Your box is ready for pickup at @15101, Tower-15, Prestige Tranquility, Budigere Cross. (Contact: 9343207515)${o.pickupSlot ? `\n🕒 Selected Slot: ${o.pickupSlot}` : ''}` : '🚚 Our team is assigning your Porter driver now.'}\n\nThank you for choosing pure cow ghee & unrefined jaggery goodness!`;
 
                                 // 3. Porter Dispatched Alert
                                 const waPorterText = `Namaste ${patronName}! 🚚\n\nYour order *#${o.orderId}* is out for delivery via Porter!\n\n👤 *Driver:* ${porter?.driver || 'Assigned Driver'}${porter?.phone ? ` (+91 ${porter.phone})` : ''}\n📦 *Booking Ref:* ${porter?.booking || 'Porter Booking'}\n💵 *Porter Fare:* ${porter?.fare ? `₹${porter.fare} (Pay to driver)` : 'As per Porter app'}\n\nPlease keep your phone reachable. Enjoy your fresh laddus!`;
@@ -4519,24 +5364,66 @@ export default function App() {
             })()}
 
             {/* SUB-VIEW B: INVENTORY & MENU CATALOG MANAGER */}
-            {adminSection === 'inventory' && (
+            {adminSection === 'inventory' && (() => {
+              const activeCount = products.filter(p => p.isActive !== false).length;
+              const inactiveCount = products.filter(p => p.isActive === false).length;
+              const lowOutCount = products.filter(p => p.stockStatus === 'LOW_STOCK' || p.stockStatus === 'OUT_OF_STOCK').length;
+              const filteredInventory = products.filter(p => {
+                if (inventoryFilter === 'ACTIVE') return p.isActive !== false;
+                if (inventoryFilter === 'INACTIVE') return p.isActive === false;
+                if (inventoryFilter === 'LOW_OUT') return p.stockStatus === 'LOW_STOCK' || p.stockStatus === 'OUT_OF_STOCK';
+                return true;
+              });
+
+              return (
               <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px', flexWrap: 'wrap', gap: '12px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '12px' }}>
                   <div>
                     <h2 style={{ fontSize: '1.4rem', fontWeight: '800', color: '#4A121E', margin: 0 }}>
                       Inventory, Pricing & MOQ Manager
                     </h2>
                     <div style={{ fontSize: '0.82rem', color: '#64748B' }}>
-                      Update minimum order quantities, stock status, variations, and images across the live store.
+                      Control storefront Active visibility, prioritized multi-images, MOQ & stock across the live store.
                     </div>
                   </div>
 
                   <button
-                    onClick={() => setShowAddProductModal(true)}
+                    onClick={() => {
+                      setNewImageUrlInput('');
+                      setShowAddProductModal(true);
+                    }}
                     style={{ background: '#4A121E', color: '#fff', border: 'none', padding: '10px 18px', borderRadius: '8px', fontWeight: '800', fontSize: '0.88rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
                   >
                     + Add New Item / Variation
                   </button>
+                </div>
+
+                {/* Visibility & Stock Filter Bar */}
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '16px' }}>
+                  {[
+                    { key: 'ALL', label: `All Catalog (${products.length})` },
+                    { key: 'ACTIVE', label: `🟢 Active on Storefront (${activeCount})` },
+                    { key: 'INACTIVE', label: `⛔ Inactive / Hidden (${inactiveCount})` },
+                    { key: 'LOW_OUT', label: `⚠️ Low / Out of Stock (${lowOutCount})` }
+                  ].map(tab => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setInventoryFilter(tab.key)}
+                      style={{
+                        background: inventoryFilter === tab.key ? '#4A121E' : '#FFFFFF',
+                        color: inventoryFilter === tab.key ? '#FFFFFF' : '#475569',
+                        border: inventoryFilter === tab.key ? '1px solid #4A121E' : '1px solid #CBD5E1',
+                        padding: '7px 14px',
+                        borderRadius: '20px',
+                        fontSize: '0.78rem',
+                        fontWeight: '800',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
                 </div>
 
                 {/* Quick Store-Wide Laddu MOQ Switch */}
@@ -4567,16 +5454,65 @@ export default function App() {
 
                 {/* Product Inventory Cards Grid */}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '18px' }}>
-                  {products.map(p => (
-                    <div key={p.sku} style={{ background: '#fff', borderRadius: '16px', border: '1px solid #E2E8F0', padding: '16px', boxShadow: '0 4px 12px rgba(0,0,0,0.03)', display: 'flex', flexDirection: 'column' }}>
-                      
+                  {filteredInventory.map(p => {
+                    const pImgs = getProductImages(p);
+                    const isProdActive = p.isActive !== false;
+                    return (
+                    <div key={p.sku} style={{
+                      background: isProdActive ? '#fff' : '#F8FAFC',
+                      borderRadius: '16px',
+                      border: isProdActive ? '1px solid #E2E8F0' : '1.5px dashed #FCA5A5',
+                      padding: '16px',
+                      boxShadow: '0 4px 12px rgba(0,0,0,0.03)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      opacity: isProdActive ? 1 : 0.85
+                    }}>
+                      {/* Active Flag Banner + Quick Toggle */}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', paddingBottom: '8px', borderBottom: '1px solid #F1F5F9' }}>
+                        <span style={{
+                          background: isProdActive ? '#ECFDF5' : '#FEE2E2',
+                          color: isProdActive ? '#065F46' : '#991B1B',
+                          border: isProdActive ? '1px solid #86EFAC' : '1px solid #FCA5A5',
+                          padding: '3px 9px',
+                          borderRadius: '12px',
+                          fontSize: '0.7rem',
+                          fontWeight: '800'
+                        }}>
+                          {isProdActive ? '🟢 ACTIVE ON WEBSITE' : '⛔ INACTIVE (HIDDEN)'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => toggleProductActive(p.sku)}
+                          style={{
+                            background: isProdActive ? '#FEF2F2' : '#059669',
+                            color: isProdActive ? '#991B1B' : '#FFFFFF',
+                            border: isProdActive ? '1px solid #FCA5A5' : 'none',
+                            padding: '4px 10px',
+                            borderRadius: '8px',
+                            fontSize: '0.7rem',
+                            fontWeight: '800',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          {isProdActive ? 'Set Inactive' : 'Activate SKU'}
+                        </button>
+                      </div>
+
                       <div style={{ display: 'flex', gap: '12px', marginBottom: '12px' }}>
-                        <img 
-                          src={p.image} 
-                          alt={p.name} 
-                          style={{ width: '64px', height: '64px', borderRadius: '10px', objectFit: 'cover' }}
-                          onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
-                        />
+                        <div style={{ position: 'relative', width: '64px', height: '64px', flexShrink: 0 }}>
+                          <img 
+                            src={pImgs[0]} 
+                            alt={p.name} 
+                            style={{ width: '64px', height: '64px', borderRadius: '10px', objectFit: 'cover', filter: isProdActive ? 'none' : 'grayscale(60%)' }}
+                            onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
+                          />
+                          {pImgs.length > 1 && (
+                            <span style={{ position: 'absolute', bottom: '-4px', right: '-4px', background: '#4A121E', color: '#FDE68A', fontSize: '0.62rem', fontWeight: '800', padding: '1px 5px', borderRadius: '6px', border: '1px solid #fff' }}>
+                              📷 {pImgs.length}
+                            </span>
+                          )}
+                        </div>
                         <div style={{ flex: 1 }}>
                           <div style={{ fontWeight: '800', fontSize: '1rem', color: '#4A121E' }}>{p.name}</div>
                           <div style={{ fontSize: '0.75rem', color: '#64748B', fontWeight: '700' }}>SKU: {p.sku}</div>
@@ -4650,18 +5586,438 @@ export default function App() {
                       </div>
 
                       <button
-                        onClick={() => setEditingProduct(p)}
+                        onClick={() => {
+                          setNewImageUrlInput('');
+                          setEditingProduct({ ...p, images: getProductImages(p), isActive: p.isActive !== false });
+                        }}
                         style={{ marginTop: 'auto', background: '#F1F5F9', border: '1px solid #CBD5E1', padding: '8px', borderRadius: '8px', fontWeight: '700', fontSize: '0.82rem', color: '#4A121E', cursor: 'pointer' }}
                       >
-                        ✏️ Edit Price, MOQ & Stock
+                        ✏️ Edit Price, Photos, Active & Stock
                       </button>
 
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
 
               </div>
-            )}
+              );
+            })()}
+
+            {/* SUB-VIEW B2: INTELLIGENT PICK-UP SLOT MANAGER */}
+            {adminSection === 'slots' && (() => {
+              const handleAddSlot = async (e) => {
+                e.preventDefault();
+                if (newSlotForm.type === 'SPECIFIC_DATE' && !newSlotForm.specificDate) {
+                  alert('Please pick a specific calendar date.');
+                  return;
+                }
+                if (!newSlotForm.startTime || !newSlotForm.endTime || newSlotForm.startTime >= newSlotForm.endTime) {
+                  alert('End Time must be later than Start Time.');
+                  return;
+                }
+                const dow = Number(newSlotForm.dayOfWeek ?? 1);
+                const newEntry = {
+                  id: `slot-${Date.now()}`,
+                  type: newSlotForm.type || 'WEEKLY',
+                  dayOfWeek: dow,
+                  dayName: WEEKDAY_NAMES[dow],
+                  specificDate: newSlotForm.type === 'SPECIFIC_DATE' ? newSlotForm.specificDate : '',
+                  startTime: newSlotForm.startTime,
+                  endTime: newSlotForm.endTime,
+                  label: (newSlotForm.label || '').trim() || (newSlotForm.type === 'SPECIFIC_DATE' ? 'Special Pickup Window' : `${WEEKDAY_NAMES[dow]} Pickup Batch`),
+                  active: newSlotForm.active !== false
+                };
+                await savePickupSlots([...pickupSlots, newEntry]);
+                setNewSlotForm({
+                  type: 'WEEKLY',
+                  dayOfWeek: 5,
+                  specificDate: '',
+                  startTime: '17:00',
+                  endTime: '21:00',
+                  label: 'Special Fresh Batch',
+                  active: true
+                });
+                alert('✓ Pick-up slot added and synced live to the Customer website!');
+              };
+
+              const handleSaveEditedSlot = async (e) => {
+                e.preventDefault();
+                if (!editingSlot) return;
+                if (editingSlot.type === 'SPECIFIC_DATE' && !editingSlot.specificDate) {
+                  alert('Please provide a specific date.');
+                  return;
+                }
+                if (!editingSlot.startTime || !editingSlot.endTime || editingSlot.startTime >= editingSlot.endTime) {
+                  alert('End Time must be later than Start Time.');
+                  return;
+                }
+                const dow = Number(editingSlot.dayOfWeek ?? 1);
+                const updatedSlot = {
+                  ...editingSlot,
+                  dayOfWeek: dow,
+                  dayName: WEEKDAY_NAMES[dow],
+                  specificDate: editingSlot.type === 'SPECIFIC_DATE' ? editingSlot.specificDate : ''
+                };
+                const next = pickupSlots.map(sl => sl.id === updatedSlot.id ? updatedSlot : sl);
+                await savePickupSlots(next);
+                setEditingSlot(null);
+                alert('✓ Pick-up slot updated across live store!');
+              };
+
+              const handleToggleSlotActive = async (slotId) => {
+                const next = pickupSlots.map(sl => sl.id === slotId ? { ...sl, active: sl.active === false ? true : false } : sl);
+                await savePickupSlots(next);
+              };
+
+              const handleDeleteSlot = async (slotId) => {
+                if (!window.confirm('Delete this pick-up slot? Customers will no longer see it at checkout.')) return;
+                const next = pickupSlots.filter(sl => sl.id !== slotId);
+                await savePickupSlots(next);
+              };
+
+              const handleResetDefaultSlots = async () => {
+                if (!window.confirm('Reset slots to default (Monday, Wednesday, Saturday 5:00 PM - 9:00 PM)?')) return;
+                await savePickupSlots(DEFAULT_PICKUP_SLOTS);
+              };
+
+              return (
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px', flexWrap: 'wrap', gap: '12px' }}>
+                    <div>
+                      <h2 style={{ fontSize: '1.4rem', fontWeight: '800', color: '#4A121E', margin: 0 }}>
+                        Intelligent Kitchen Pick-up Slot Manager
+                      </h2>
+                      <div style={{ fontSize: '0.82rem', color: '#64748B' }}>
+                        Configure recurring weekly days or special festive dates. Automatically skips expired same-day cutoffs and updates the live Customer Storefront in real time.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleResetDefaultSlots}
+                      style={{ background: '#F1F5F9', color: '#475569', border: '1px solid #CBD5E1', padding: '8px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '0.8rem', cursor: 'pointer' }}
+                    >
+                      ↺ Reset to Mon / Wed / Sat Defaults
+                    </button>
+                  </div>
+
+                  {/* LIVE CUSTOMER STOREFRONT PREVIEW */}
+                  <div style={{ background: '#ECFDF5', border: '1.5px solid #86EFAC', borderRadius: '14px', padding: '14px 18px', marginBottom: '20px' }}>
+                    <div style={{ fontSize: '0.82rem', fontWeight: '800', color: '#065F46', marginBottom: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                      <span>👁️ LIVE CUSTOMER VIEW: UPCOMING PICK-UP SLOTS SHOWN AT CHECKOUT RIGHT NOW</span>
+                      <span style={{ fontSize: '0.72rem', color: '#047857' }}>Sorted chronologically • 15-min closing cutoff active</span>
+                    </div>
+                    {upcomingPickupSlots.length === 0 ? (
+                      <div style={{ fontSize: '0.82rem', color: '#991B1B', fontWeight: '700' }}>
+                        No active pick-up slots enabled. Customers will see a flexible pickup note box.
+                      </div>
+                    ) : (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '10px' }}>
+                        {upcomingPickupSlots.map((up, i) => (
+                          <div key={up.slotId} style={{ background: '#fff', border: i === 0 ? '2px solid #059669' : '1px solid #A7F3D0', borderRadius: '10px', padding: '10px 12px' }}>
+                            <div style={{ fontWeight: '800', fontSize: '0.84rem', color: '#065F46' }}>
+                              {i === 0 ? '⭐ ' : ''}{up.displayLabel}
+                            </div>
+                            <div style={{ fontSize: '0.73rem', color: '#64748B', marginTop: '2px' }}>
+                              {up.label} {up.rolledOverFromToday ? '(Rolled to next week)' : ''}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '20px', alignItems: 'start' }}>
+                    {/* LEFT: ADD NEW PICK-UP SLOT FORM */}
+                    <div style={{ background: '#FFFFFF', borderRadius: '16px', border: '1.5px solid #FDE68A', padding: '20px', boxShadow: '0 4px 12px rgba(0,0,0,0.03)' }}>
+                      <h3 style={{ margin: '0 0 12px', fontSize: '1.08rem', color: '#4A121E', fontWeight: '800' }}>
+                        + Add New Pick-up Slot
+                      </h3>
+                      <form onSubmit={handleAddSlot}>
+                        <div style={{ marginBottom: '10px' }}>
+                          <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
+                            SCHEDULE TYPE
+                          </label>
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                            <button
+                              type="button"
+                              onClick={() => setNewSlotForm({ ...newSlotForm, type: 'WEEKLY' })}
+                              style={{
+                                padding: '8px',
+                                borderRadius: '8px',
+                                border: newSlotForm.type === 'WEEKLY' ? '2px solid #4A121E' : '1px solid #CBD5E1',
+                                background: newSlotForm.type === 'WEEKLY' ? '#FAF6F0' : '#fff',
+                                color: '#4A121E',
+                                fontWeight: '800',
+                                fontSize: '0.78rem',
+                                cursor: 'pointer'
+                              }}
+                            >
+                              🔁 Recurring Weekly Day
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setNewSlotForm({ ...newSlotForm, type: 'SPECIFIC_DATE' })}
+                              style={{
+                                padding: '8px',
+                                borderRadius: '8px',
+                                border: newSlotForm.type === 'SPECIFIC_DATE' ? '2px solid #4A121E' : '1px solid #CBD5E1',
+                                background: newSlotForm.type === 'SPECIFIC_DATE' ? '#FAF6F0' : '#fff',
+                                color: '#4A121E',
+                                fontWeight: '800',
+                                fontSize: '0.78rem',
+                                cursor: 'pointer'
+                              }}
+                            >
+                              📅 Specific Date
+                            </button>
+                          </div>
+                        </div>
+
+                        {newSlotForm.type === 'WEEKLY' ? (
+                          <div style={{ marginBottom: '10px' }}>
+                            <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
+                              DAY OF WEEK *
+                            </label>
+                            <select
+                              value={newSlotForm.dayOfWeek}
+                              onChange={e => setNewSlotForm({ ...newSlotForm, dayOfWeek: Number(e.target.value) })}
+                              style={{ width: '100%', boxSizing: 'border-box', padding: '9px 10px', borderRadius: '8px', border: '1px solid #CBD5E1', fontSize: '0.85rem', fontWeight: '700' }}
+                            >
+                              {WEEKDAY_NAMES.map((dName, idx) => (
+                                <option key={idx} value={idx}>{dName}</option>
+                              ))}
+                            </select>
+                          </div>
+                        ) : (
+                          <div style={{ marginBottom: '10px' }}>
+                            <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
+                              SPECIFIC PICKUP DATE *
+                            </label>
+                            <input
+                              type="date"
+                              required
+                              value={newSlotForm.specificDate}
+                              onChange={e => setNewSlotForm({ ...newSlotForm, specificDate: e.target.value })}
+                              style={{ width: '100%', boxSizing: 'border-box', padding: '9px 10px', borderRadius: '8px', border: '1px solid #CBD5E1', fontSize: '0.85rem', fontWeight: '700' }}
+                            />
+                          </div>
+                        )}
+
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '10px' }}>
+                          <div>
+                            <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
+                              START TIME *
+                            </label>
+                            <input
+                              type="time"
+                              required
+                              value={newSlotForm.startTime}
+                              onChange={e => setNewSlotForm({ ...newSlotForm, startTime: e.target.value })}
+                              style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '8px', border: '1px solid #CBD5E1', fontSize: '0.85rem', fontWeight: '700' }}
+                            />
+                          </div>
+                          <div>
+                            <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
+                              END TIME *
+                            </label>
+                            <input
+                              type="time"
+                              required
+                              value={newSlotForm.endTime}
+                              onChange={e => setNewSlotForm({ ...newSlotForm, endTime: e.target.value })}
+                              style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: '8px', border: '1px solid #CBD5E1', fontSize: '0.85rem', fontWeight: '700' }}
+                            />
+                          </div>
+                        </div>
+
+                        <div style={{ marginBottom: '14px' }}>
+                          <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
+                            BATCH / SLOT LABEL
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="e.g. Friday Evening Fresh Batch / Festive Pickup"
+                            value={newSlotForm.label}
+                            onChange={e => setNewSlotForm({ ...newSlotForm, label: e.target.value })}
+                            style={{ width: '100%', boxSizing: 'border-box', padding: '9px 10px', borderRadius: '8px', border: '1px solid #CBD5E1', fontSize: '0.85rem' }}
+                          />
+                        </div>
+
+                        <button
+                          type="submit"
+                          style={{ width: '100%', background: 'linear-gradient(135deg, #4A121E 0%, #831843 100%)', color: '#fff', border: 'none', padding: '11px', borderRadius: '8px', fontWeight: '800', fontSize: '0.9rem', cursor: 'pointer' }}
+                        >
+                          + Save & Publish Pick-up Slot
+                        </button>
+                      </form>
+                    </div>
+
+                    {/* RIGHT: CONFIGURED SLOTS LIST (EDIT / TOGGLE / DELETE) */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                      {pickupSlots.map(sl => {
+                        const isEditingThis = editingSlot && editingSlot.id === sl.id;
+                        const matchingUpcoming = upcomingPickupSlots.find(u => u.slotId === sl.id);
+                        return (
+                          <div key={sl.id} style={{
+                            background: sl.active !== false ? '#FFFFFF' : '#F8FAFC',
+                            borderRadius: '14px',
+                            border: sl.active !== false ? '1px solid #CBD5E1' : '1.5px dashed #FCA5A5',
+                            padding: '14px 16px',
+                            boxShadow: '0 2px 8px rgba(0,0,0,0.02)'
+                          }}>
+                            {isEditingThis ? (
+                              <form onSubmit={handleSaveEditedSlot}>
+                                <div style={{ fontWeight: '800', color: '#4A121E', fontSize: '0.88rem', marginBottom: '10px' }}>
+                                  ✏️ Editing Slot
+                                </div>
+                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' }}>
+                                  <select
+                                    value={editingSlot.type || 'WEEKLY'}
+                                    onChange={e => setEditingSlot({ ...editingSlot, type: e.target.value })}
+                                    style={{ padding: '7px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.8rem', fontWeight: '700' }}
+                                  >
+                                    <option value="WEEKLY">Recurring Weekly</option>
+                                    <option value="SPECIFIC_DATE">Specific Date</option>
+                                  </select>
+                                  {editingSlot.type === 'SPECIFIC_DATE' ? (
+                                    <input
+                                      type="date"
+                                      value={editingSlot.specificDate || ''}
+                                      onChange={e => setEditingSlot({ ...editingSlot, specificDate: e.target.value })}
+                                      style={{ padding: '7px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.8rem', fontWeight: '700' }}
+                                    />
+                                  ) : (
+                                    <select
+                                      value={editingSlot.dayOfWeek ?? 1}
+                                      onChange={e => setEditingSlot({ ...editingSlot, dayOfWeek: Number(e.target.value) })}
+                                      style={{ padding: '7px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.8rem', fontWeight: '700' }}
+                                    >
+                                      {WEEKDAY_NAMES.map((dName, idx) => (
+                                        <option key={idx} value={idx}>{dName}</option>
+                                      ))}
+                                    </select>
+                                  )}
+                                </div>
+                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' }}>
+                                  <input
+                                    type="time"
+                                    value={editingSlot.startTime}
+                                    onChange={e => setEditingSlot({ ...editingSlot, startTime: e.target.value })}
+                                    style={{ padding: '7px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.8rem' }}
+                                  />
+                                  <input
+                                    type="time"
+                                    value={editingSlot.endTime}
+                                    onChange={e => setEditingSlot({ ...editingSlot, endTime: e.target.value })}
+                                    style={{ padding: '7px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.8rem' }}
+                                  />
+                                </div>
+                                <input
+                                  type="text"
+                                  value={editingSlot.label || ''}
+                                  onChange={e => setEditingSlot({ ...editingSlot, label: e.target.value })}
+                                  placeholder="Slot label"
+                                  style={{ width: '100%', boxSizing: 'border-box', padding: '7px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.8rem', marginBottom: '10px' }}
+                                />
+                                <div style={{ display: 'flex', gap: '8px' }}>
+                                  <button type="submit" style={{ flex: 1, background: '#059669', color: '#fff', border: 'none', padding: '8px', borderRadius: '6px', fontWeight: '800', fontSize: '0.8rem', cursor: 'pointer' }}>
+                                    💾 Save Changes
+                                  </button>
+                                  <button type="button" onClick={() => setEditingSlot(null)} style={{ background: '#F1F5F9', color: '#475569', border: '1px solid #CBD5E1', padding: '8px 14px', borderRadius: '6px', fontWeight: '700', fontSize: '0.8rem', cursor: 'pointer' }}>
+                                    Cancel
+                                  </button>
+                                </div>
+                              </form>
+                            ) : (
+                              <div>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px', marginBottom: '8px' }}>
+                                  <div>
+                                    <div style={{ fontWeight: '800', fontSize: '0.98rem', color: '#4A121E' }}>
+                                      {sl.type === 'SPECIFIC_DATE' ? `📅 ${sl.specificDate}` : `🔁 Every ${WEEKDAY_NAMES[Number(sl.dayOfWeek ?? 1)]}`} • {formatTime12h(sl.startTime)} – {formatTime12h(sl.endTime)}
+                                    </div>
+                                    <div style={{ fontSize: '0.78rem', color: '#64748B', marginTop: '2px' }}>
+                                      {sl.label}
+                                    </div>
+                                    {matchingUpcoming && (
+                                      <div style={{ fontSize: '0.73rem', color: '#059669', fontWeight: '800', marginTop: '4px' }}>
+                                        Next Customer Slot: {matchingUpcoming.displayLabel}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <span style={{
+                                    background: sl.active !== false ? '#DEF7EC' : '#FEE2E2',
+                                    color: sl.active !== false ? '#03543F' : '#991B1B',
+                                    padding: '3px 9px',
+                                    borderRadius: '10px',
+                                    fontSize: '0.7rem',
+                                    fontWeight: '800',
+                                    whiteSpace: 'nowrap'
+                                  }}>
+                                    {sl.active !== false ? '🟢 ACTIVE' : '⏸️ PAUSED'}
+                                  </span>
+                                </div>
+
+                                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleSlotActive(sl.id)}
+                                    style={{
+                                      background: sl.active !== false ? '#FEF3C7' : '#ECFDF5',
+                                      color: sl.active !== false ? '#92400E' : '#065F46',
+                                      border: '1px solid #CBD5E1',
+                                      padding: '5px 10px',
+                                      borderRadius: '6px',
+                                      fontSize: '0.74rem',
+                                      fontWeight: '800',
+                                      cursor: 'pointer'
+                                    }}
+                                  >
+                                    {sl.active !== false ? 'Pause Slot' : 'Activate Slot'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingSlot({ ...sl })}
+                                    style={{
+                                      background: '#F1F5F9',
+                                      color: '#4A121E',
+                                      border: '1px solid #CBD5E1',
+                                      padding: '5px 10px',
+                                      borderRadius: '6px',
+                                      fontSize: '0.74rem',
+                                      fontWeight: '800',
+                                      cursor: 'pointer'
+                                    }}
+                                  >
+                                    ✏️ Modify
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteSlot(sl.id)}
+                                    style={{
+                                      background: '#FEF2F2',
+                                      color: '#991B1B',
+                                      border: '1px solid #FCA5A5',
+                                      padding: '5px 10px',
+                                      borderRadius: '6px',
+                                      fontSize: '0.74rem',
+                                      fontWeight: '800',
+                                      cursor: 'pointer'
+                                    }}
+                                  >
+                                    🗑️ Delete
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* SUB-VIEW C: PATRON REVIEWS & RATINGS ANALYTICS */}
             {adminSection === 'reviews' && (() => {
@@ -5875,133 +7231,8 @@ export default function App() {
                 />
               </div>
 
-              {/* SECTION 5: IMAGE SELECTION (FOLDER / BROWSER / GALLERY) */}
-              <div style={{ marginBottom: '16px', background: '#FAF6F0', padding: '14px', borderRadius: '14px', border: '1.5px solid #FDE68A' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-                  <label style={{ fontSize: '0.78rem', fontWeight: '800', color: '#4A121E' }}>
-                    PRODUCT IMAGE SELECTION
-                  </label>
-                  <span style={{ fontSize: '0.72rem', color: '#64748B' }}>
-                    Select from folder or catalog
-                  </span>
-                </div>
-
-                <div style={{ display: 'flex', gap: '14px', alignItems: 'center', marginBottom: '12px' }}>
-                  {/* Live Thumbnail Preview */}
-                  <div style={{ width: '84px', height: '84px', borderRadius: '12px', overflow: 'hidden', border: '2px solid #CBD5E1', background: '#fff', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }}>
-                    <img
-                      src={editingProduct.image || 'images/TheLadduStory_Logo.jpg'}
-                      alt={editingProduct.name}
-                      style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                      onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
-                    />
-                  </div>
-
-                  {/* Actions to pick image */}
-                  <div style={{ flex: 1 }}>
-                    <input
-                      type="file"
-                      id="edit-product-file-input"
-                      accept="image/*"
-                      style={{ display: 'none' }}
-                      onChange={e => {
-                        const file = e.target.files && e.target.files[0];
-                        if (!file) return;
-                        const reader = new FileReader();
-                        reader.onload = (ev) => {
-                          setEditingProduct({ ...editingProduct, image: ev.target.result });
-                        };
-                        reader.readAsDataURL(file);
-                      }}
-                    />
-
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
-                      <button
-                        type="button"
-                        id="btn-browse-device-img"
-                        onClick={() => document.getElementById('edit-product-file-input')?.click()}
-                        style={{
-                          background: '#4A121E',
-                          color: '#fff',
-                          border: 'none',
-                          padding: '8px 14px',
-                          borderRadius: '8px',
-                          fontWeight: '800',
-                          fontSize: '0.78rem',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          boxShadow: '0 2px 6px rgba(74, 18, 30, 0.25)'
-                        }}
-                      >
-                        📁 Select Image from Folder / Device
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setShowGalleryDrawer(!showGalleryDrawer)}
-                        style={{
-                          background: '#fff',
-                          color: '#4A121E',
-                          border: '1.5px solid #B45309',
-                          padding: '8px 12px',
-                          borderRadius: '8px',
-                          fontWeight: '800',
-                          fontSize: '0.78rem',
-                          cursor: 'pointer'
-                        }}
-                      >
-                        🖼️ {showGalleryDrawer ? 'Hide Catalog Photos' : 'Choose Catalog Photo'}
-                      </button>
-                    </div>
-
-                    <input
-                      type="text"
-                      placeholder="Or enter image URL / path (e.g. images/products/DATES-POPS.jpg)"
-                      value={editingProduct.image || ''}
-                      onChange={e => setEditingProduct({ ...editingProduct, image: e.target.value })}
-                      style={{ width: '100%', boxSizing: 'border-box', padding: '7px 10px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.78rem' }}
-                    />
-                  </div>
-                </div>
-
-                {/* EXPANDABLE CATALOG GALLERY PICKER */}
-                {showGalleryDrawer && (
-                  <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed #CBD5E1' }}>
-                    <div style={{ fontSize: '0.72rem', fontWeight: '800', color: '#475569', marginBottom: '8px' }}>
-                      CLICK ANY CATALOG PHOTO TO SELECT:
-                    </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', maxHeight: '160px', overflowY: 'auto', padding: '4px' }}>
-                      {CATALOG_GALLERY_IMAGES.map(item => (
-                        <div
-                          key={item.file}
-                          onClick={() => setEditingProduct({ ...editingProduct, image: item.file })}
-                          style={{
-                            background: editingProduct.image === item.file ? '#FEF3C7' : '#fff',
-                            border: editingProduct.image === item.file ? '2px solid #B45309' : '1px solid #E2E8F0',
-                            borderRadius: '8px',
-                            padding: '4px',
-                            cursor: 'pointer',
-                            textAlign: 'center',
-                            transition: 'transform 0.15s ease'
-                          }}
-                        >
-                          <img
-                            src={item.file}
-                            alt={item.name}
-                            style={{ width: '100%', height: '48px', objectFit: 'cover', borderRadius: '4px' }}
-                            onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
-                          />
-                          <div style={{ fontSize: '0.68rem', fontWeight: '700', color: '#1E293B', marginTop: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                            {item.name}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
+              {/* SECTION 5: ACTIVE VISIBILITY & MULTI-IMAGE PRIORITIZER */}
+              {renderProductMediaAndVisibilitySection(editingProduct, setEditingProduct, 'edit-product-file-input')}
 
               {/* Action Buttons */}
               <div style={{ display: 'flex', gap: '10px', marginTop: '18px' }}>
@@ -6357,133 +7588,8 @@ export default function App() {
                 />
               </div>
 
-              {/* SECTION 5: IMAGE SELECTION */}
-              <div style={{ marginBottom: '16px', background: '#FAF6F0', padding: '14px', borderRadius: '14px', border: '1.5px solid #FDE68A' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-                  <label style={{ fontSize: '0.78rem', fontWeight: '800', color: '#4A121E' }}>
-                    PRODUCT IMAGE SELECTION
-                  </label>
-                  <span style={{ fontSize: '0.72rem', color: '#64748B' }}>
-                    Select from folder or catalog
-                  </span>
-                </div>
-
-                <div style={{ display: 'flex', gap: '14px', alignItems: 'center', marginBottom: '12px' }}>
-                  {/* Live Thumbnail Preview */}
-                  <div style={{ width: '84px', height: '84px', borderRadius: '12px', overflow: 'hidden', border: '2px solid #CBD5E1', background: '#fff', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }}>
-                    <img
-                      src={newProductForm.image || 'images/TheLadduStory_Logo.jpg'}
-                      alt="New Product Preview"
-                      style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                      onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
-                    />
-                  </div>
-
-                  {/* Actions to pick image */}
-                  <div style={{ flex: 1 }}>
-                    <input
-                      type="file"
-                      id="new-product-file-input"
-                      accept="image/*"
-                      style={{ display: 'none' }}
-                      onChange={e => {
-                        const file = e.target.files && e.target.files[0];
-                        if (!file) return;
-                        const reader = new FileReader();
-                        reader.onload = (ev) => {
-                          setNewProductForm({ ...newProductForm, image: ev.target.result });
-                        };
-                        reader.readAsDataURL(file);
-                      }}
-                    />
-
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
-                      <button
-                        type="button"
-                        id="btn-browse-new-img"
-                        onClick={() => document.getElementById('new-product-file-input')?.click()}
-                        style={{
-                          background: '#4A121E',
-                          color: '#fff',
-                          border: 'none',
-                          padding: '8px 14px',
-                          borderRadius: '8px',
-                          fontWeight: '800',
-                          fontSize: '0.78rem',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          boxShadow: '0 2px 6px rgba(74, 18, 30, 0.25)'
-                        }}
-                      >
-                        📁 Select Image from Folder / Device
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setShowGalleryDrawer(!showGalleryDrawer)}
-                        style={{
-                          background: '#fff',
-                          color: '#4A121E',
-                          border: '1.5px solid #B45309',
-                          padding: '8px 12px',
-                          borderRadius: '8px',
-                          fontWeight: '800',
-                          fontSize: '0.78rem',
-                          cursor: 'pointer'
-                        }}
-                      >
-                        🖼️ {showGalleryDrawer ? 'Hide Catalog Photos' : 'Choose Catalog Photo'}
-                      </button>
-                    </div>
-
-                    <input
-                      type="text"
-                      placeholder="Or enter image URL / path (e.g. images/products/DATES-POPS.jpg)"
-                      value={newProductForm.image || ''}
-                      onChange={e => setNewProductForm({ ...newProductForm, image: e.target.value })}
-                      style={{ width: '100%', boxSizing: 'border-box', padding: '7px 10px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.78rem' }}
-                    />
-                  </div>
-                </div>
-
-                {/* EXPANDABLE CATALOG GALLERY PICKER */}
-                {showGalleryDrawer && (
-                  <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed #CBD5E1' }}>
-                    <div style={{ fontSize: '0.72rem', fontWeight: '800', color: '#475569', marginBottom: '8px' }}>
-                      CLICK ANY CATALOG PHOTO TO SELECT:
-                    </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', maxHeight: '160px', overflowY: 'auto', padding: '4px' }}>
-                      {CATALOG_GALLERY_IMAGES.map(item => (
-                        <div
-                          key={item.file}
-                          onClick={() => setNewProductForm({ ...newProductForm, image: item.file })}
-                          style={{
-                            background: newProductForm.image === item.file ? '#FEF3C7' : '#fff',
-                            border: newProductForm.image === item.file ? '2px solid #B45309' : '1px solid #E2E8F0',
-                            borderRadius: '8px',
-                            padding: '4px',
-                            cursor: 'pointer',
-                            textAlign: 'center',
-                            transition: 'transform 0.15s ease'
-                          }}
-                        >
-                          <img
-                            src={item.file}
-                            alt={item.name}
-                            style={{ width: '100%', height: '48px', objectFit: 'cover', borderRadius: '4px' }}
-                            onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
-                          />
-                          <div style={{ fontSize: '0.68rem', fontWeight: '700', color: '#1E293B', marginTop: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                            {item.name}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
+              {/* SECTION 5: ACTIVE VISIBILITY & MULTI-IMAGE PRIORITIZER */}
+              {renderProductMediaAndVisibilitySection(newProductForm, setNewProductForm, 'new-product-file-input')}
 
               {/* Action Buttons */}
               <div style={{ display: 'flex', gap: '10px', marginTop: '18px' }}>
@@ -6762,6 +7868,155 @@ export default function App() {
       )}
 
       {/* ------------------------------------------------------------- */}
+      {/* MODAL: PRODUCT GALLERY LIGHTBOX & QUICK PURCHASE              */}
+      {/* ------------------------------------------------------------- */}
+      {lightboxState && lightboxState.product && (() => {
+        const lbProd = lightboxState.product;
+        const lbImgs = getProductImages(lbProd);
+        const lbIdx = lightboxState.index < lbImgs.length ? lightboxState.index : 0;
+        const lbOptions = getProductWeightOptions(lbProd);
+        const lbKey = getWeight(lbProd.sku, lbProd);
+        const lbOpt = lbOptions.find(o => o.key === lbKey) || lbOptions[0];
+        const isLbOut = lbProd.stockStatus === 'OUT_OF_STOCK';
+
+        return (
+          <div
+            onClick={() => setLightboxState(null)}
+            style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.8)', backdropFilter: 'blur(4px)', zIndex: 1250, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}
+          >
+            <div
+              onClick={e => e.stopPropagation()}
+              style={{ background: '#FFFFFF', borderRadius: '22px', maxWidth: '520px', width: '100%', maxHeight: '92vh', overflowY: 'auto', border: '2px solid #FDE68A', boxShadow: '0 24px 60px rgba(0,0,0,0.4)' }}
+            >
+              <div style={{ position: 'relative', height: '300px', background: '#FFF8F0' }}>
+                <img
+                  src={lbImgs[lbIdx]}
+                  alt={`${lbProd.name} photo ${lbIdx + 1}`}
+                  style={{ width: '100%', height: '100%', objectFit: 'contain', background: '#FAF6F0' }}
+                  onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setLightboxState(null)}
+                  style={{ position: 'absolute', top: '12px', right: '12px', width: '34px', height: '34px', borderRadius: '50%', border: 'none', background: 'rgba(15,23,42,0.75)', color: '#fff', fontSize: '1rem', fontWeight: '800', cursor: 'pointer' }}
+                >
+                  ✕
+                </button>
+                {lbImgs.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setLightboxState({ product: lbProd, index: (lbIdx - 1 + lbImgs.length) % lbImgs.length })}
+                      style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', width: '36px', height: '36px', borderRadius: '50%', border: 'none', background: 'rgba(255,255,255,0.92)', color: '#4A121E', fontSize: '1.25rem', fontWeight: '900', cursor: 'pointer', boxShadow: '0 2px 10px rgba(0,0,0,0.25)' }}
+                    >
+                      ‹
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLightboxState({ product: lbProd, index: (lbIdx + 1) % lbImgs.length })}
+                      style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', width: '36px', height: '36px', borderRadius: '50%', border: 'none', background: 'rgba(255,255,255,0.92)', color: '#4A121E', fontSize: '1.25rem', fontWeight: '900', cursor: 'pointer', boxShadow: '0 2px 10px rgba(0,0,0,0.25)' }}
+                    >
+                      ›
+                    </button>
+                    <span style={{ position: 'absolute', bottom: '12px', right: '12px', background: 'rgba(15,23,42,0.78)', color: '#FDE68A', padding: '4px 10px', borderRadius: '10px', fontSize: '0.74rem', fontWeight: '800' }}>
+                      Photo {lbIdx + 1} of {lbImgs.length}
+                    </span>
+                  </>
+                )}
+              </div>
+
+              {lbImgs.length > 1 && (
+                <div style={{ display: 'flex', gap: '8px', padding: '12px 18px 0', overflowX: 'auto' }}>
+                  {lbImgs.map((thumb, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => setLightboxState({ product: lbProd, index: idx })}
+                      style={{
+                        width: '56px',
+                        height: '56px',
+                        padding: 0,
+                        borderRadius: '10px',
+                        overflow: 'hidden',
+                        flexShrink: 0,
+                        border: lbIdx === idx ? '2.5px solid #B45309' : '1px solid #CBD5E1',
+                        cursor: 'pointer',
+                        background: '#fff'
+                      }}
+                    >
+                      <img src={thumb} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div style={{ padding: '18px 20px 22px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                  <h3 style={{ margin: 0, fontSize: '1.25rem', color: '#4A121E', fontWeight: '800' }}>{lbProd.name}</h3>
+                  <span style={{ background: '#FDE68A', color: '#4A121E', padding: '3px 9px', borderRadius: '8px', fontSize: '0.72rem', fontWeight: '800' }}>{lbProd.tag}</span>
+                </div>
+                <p style={{ margin: '0 0 8px', fontSize: '0.84rem', color: '#475569', lineHeight: 1.45 }}>{lbProd.desc}</p>
+                <div style={{ fontSize: '0.78rem', color: '#059669', fontWeight: '800', marginBottom: '14px' }}>★ {lbProd.benefit}</div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: lbOptions.length === 3 ? 'repeat(3, 1fr)' : 'repeat(2, 1fr)', gap: '8px', marginBottom: '16px' }}>
+                  {lbOptions.map(opt => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setWeight(lbProd.sku, opt.key)}
+                      style={{
+                        padding: '8px 6px',
+                        borderRadius: '8px',
+                        border: lbKey === opt.key ? '2px solid #831843' : '1px solid #CBD5E1',
+                        background: lbKey === lbOpt.key && lbKey === opt.key ? '#E0F2FE' : '#fff',
+                        color: '#4A121E',
+                        fontWeight: '800',
+                        fontSize: '0.78rem',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    disabled={isLbOut}
+                    onClick={() => {
+                      addToCart(lbProd);
+                      setLightboxState(null);
+                    }}
+                    style={{
+                      flex: 1,
+                      background: isLbOut ? '#CBD5E1' : '#831843',
+                      color: '#fff',
+                      border: 'none',
+                      padding: '12px',
+                      borderRadius: '10px',
+                      fontWeight: '800',
+                      fontSize: '0.92rem',
+                      cursor: isLbOut ? 'not-allowed' : 'pointer'
+                    }}
+                  >
+                    {isLbOut ? 'Out of Stock' : `+ Add to Cart (₹${lbOpt?.price || lbProd.p500})`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLightboxState(null)}
+                    style={{ background: '#F1F5F9', border: '1px solid #CBD5E1', padding: '12px 16px', borderRadius: '10px', fontWeight: '700', color: '#475569', cursor: 'pointer' }}
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ------------------------------------------------------------- */}
       {/* MODAL: ORDER CONFIRMATION & UPSELL CHECK                      */}
       {/* ------------------------------------------------------------- */}
       {showConfirmOrderModal && (
@@ -6795,7 +8050,18 @@ export default function App() {
                 {cart.map(i => `${i.qty}x ${i.name} (${i.cleanWeight || i.packLabel})`).join(', ')}
               </div>
               <div style={{ borderTop: '1px dashed #CBD5E1', paddingTop: '6px', fontSize: '0.78rem', color: '#1E40AF' }}>
-                📍 <b>Self-Pickup Location:</b> @15101, Tower-15, Prestige Tranquility, Budigere Cross, BLR - 560049 (Contact: 9343207515)
+                {fulfillmentType === 'PICKUP' ? (
+                  <>
+                    <div>📍 <b>Self-Pickup Location:</b> @15101, Tower-15, Prestige Tranquility, Budigere Cross, BLR - 560049 (Contact: 9343207515)</div>
+                    {(selectedPickupSlot || upcomingPickupSlots[0]?.fullSlotValue) && (
+                      <div style={{ marginTop: '4px', color: '#065F46', fontWeight: '800' }}>
+                        🕒 <b>Pick-up Slot:</b> {selectedPickupSlot || upcomingPickupSlots[0]?.fullSlotValue}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div>🚚 <b>Porter Doorstep Delivery:</b> {custAddress}</div>
+                )}
               </div>
             </div>
 
@@ -6873,6 +8139,11 @@ export default function App() {
               <div style={{ color: '#64748B', marginTop: '4px', fontSize: '0.8rem' }}>
                 📍 {orderSuccess.address}
               </div>
+              {orderSuccess.pickupSlot && (
+                <div style={{ marginTop: '6px', background: '#ECFDF5', border: '1px solid #86EFAC', color: '#065F46', padding: '5px 9px', borderRadius: '6px', fontSize: '0.78rem', fontWeight: '800' }}>
+                  🕒 Pick-up Slot: {orderSuccess.pickupSlot}
+                </div>
+              )}
               <div style={{ marginTop: '8px', borderTop: '1px solid #E2E8F0', paddingTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: '800', color: '#4A121E' }}>
                 <span>Total Amount:</span>
                 <span style={{ fontSize: '1.15rem' }}>₹{orderSuccess.total.toLocaleString('en-IN')}</span>
