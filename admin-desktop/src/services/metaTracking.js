@@ -220,11 +220,16 @@ export const trackMetaEvent = (eventName, customData = {}, userInfo = {}, explic
   sendCapiRelay(eventName, eventId, customData, userInfo);
 };
 
+const formatMetaVariantId = (sku, weightLabel = '') => {
+  const cleanWeight = String(weightLabel || '').toUpperCase().replace(/[^A-Z0-9]+/g, '');
+  return cleanWeight ? `${sku}-${cleanWeight}` : String(sku || '');
+};
+
 export const trackViewContent = (product, weightLabel = '', price = 0) => {
   if (!product) return;
-  const variantId = weightLabel ? `${product.sku}-${String(weightLabel).toUpperCase().replace(/\s+/g, '')}` : product.sku;
+  const variantId = formatMetaVariantId(product.sku, weightLabel);
   trackMetaEvent('ViewContent', {
-    content_ids: [variantId, product.sku].filter(Boolean),
+    content_ids: [variantId, product.sku].filter((v, i, a) => v && a.indexOf(v) === i),
     content_name: product.name,
     content_category: product.category || 'LADDU',
     content_type: 'product',
@@ -235,9 +240,7 @@ export const trackViewContent = (product, weightLabel = '', price = 0) => {
 
 export const trackAddToCart = (cartItem) => {
   if (!cartItem) return;
-  const variantId = cartItem.cleanWeight
-    ? `${cartItem.sku}-${String(cartItem.cleanWeight).toUpperCase().replace(/\s+/g, '')}`
-    : cartItem.sku;
+  const variantId = formatMetaVariantId(cartItem.sku, cartItem.cleanWeight);
   trackMetaEvent('AddToCart', {
     content_ids: [variantId],
     content_name: cartItem.name,
@@ -251,7 +254,7 @@ export const trackAddToCart = (cartItem) => {
 export const trackInitiateCheckout = (cartItems = [], totalAmount = 0) => {
   if (!cartItems || cartItems.length === 0) return;
   const contents = cartItems.map((i) => ({
-    id: `${i.sku}-${String(i.cleanWeight || '').toUpperCase().replace(/\s+/g, '')}`.replace(/-$/, ''),
+    id: formatMetaVariantId(i.sku, i.cleanWeight),
     quantity: Number(i.qty || 1),
     item_price: Number(i.unitPrice || 0)
   }));
@@ -268,7 +271,7 @@ export const trackInitiateCheckout = (cartItems = [], totalAmount = 0) => {
 export const trackPurchase = (order, userInfo = {}) => {
   if (!order || !order.orderId) return;
   const contents = (order.items || []).map((i) => ({
-    id: `${i.sku}-${String(i.cleanWeight || '').toUpperCase().replace(/\s+/g, '')}`.replace(/-$/, ''),
+    id: formatMetaVariantId(i.sku, i.cleanWeight),
     quantity: Number(i.qty || 1),
     item_price: Number(i.unitPrice || 0)
   }));

@@ -859,6 +859,7 @@ export default function App() {
   });
   const [metaConfigSaving, setMetaConfigSaving] = useState(false);
   const [metaConfigNotice, setMetaConfigNotice] = useState('');
+  const [migratingPhotos, setMigratingPhotos] = useState(false);
   const deepLinkAppliedRef = useRef(false);
 
   // Orders Store (Supabase PostgreSQL is primary)
@@ -3972,7 +3973,12 @@ export default function App() {
                             <button
                               key={opt.key}
                               type="button"
-                              onClick={() => setWeight(product.sku, opt.key)}
+                              onClick={() => {
+                                setWeight(product.sku, opt.key);
+                                if (!isStaffUrl) {
+                                  trackViewContent(product, opt.weight, opt.price);
+                                }
+                              }}
                               style={{
                                 padding: '7px 3px',
                                 borderRadius: '8px',
@@ -6534,6 +6540,56 @@ export default function App() {
                 }
               };
 
+              const handleMigrateInlinePhotosToCloud = async () => {
+                if (migratingPhotos) return;
+                setMigratingPhotos(true);
+                setMetaConfigNotice('');
+                let convertedCount = 0;
+                let failedError = '';
+                try {
+                  const updatedProducts = [];
+                  for (const prod of products) {
+                    const imgs = getProductImages(prod);
+                    let changed = false;
+                    const nextImgs = [];
+                    for (let idx = 0; idx < imgs.length; idx++) {
+                      const src = imgs[idx];
+                      if (/^data:image\//i.test(src)) {
+                        const upRes = await uploadProductImageToSupabase(src, prod.sku, `photo_${idx + 1}.jpg`);
+                        if (upRes && upRes.success && upRes.publicUrl) {
+                          nextImgs.push(upRes.publicUrl);
+                          convertedCount += 1;
+                          changed = true;
+                        } else {
+                          if (!failedError) failedError = upRes?.error || 'Storage bucket error';
+                          nextImgs.push(src);
+                        }
+                      } else {
+                        nextImgs.push(src);
+                      }
+                    }
+                    if (changed) {
+                      const nextProd = { ...prod, images: nextImgs, image: nextImgs[0] || prod.image };
+                      await upsertProductInSupabase(nextProd);
+                      updatedProducts.push(nextProd);
+                    } else {
+                      updatedProducts.push(prod);
+                    }
+                  }
+                  if (convertedCount > 0) {
+                    setProducts(updatedProducts);
+                    try { localStorage.setItem('tls_products_db', JSON.stringify(updatedProducts)); } catch (e) {}
+                    setMetaConfigNotice(`✓ Migrated ${convertedCount} photo(s) to public Supabase Storage HTTPS URLs! Refresh your Meta Data Source to show real photos.`);
+                  } else if (failedError) {
+                    setMetaConfigNotice(`⚠️ Could not upload photos (${failedError}). Please run Section 13 Storage SQL in Supabase SQL Editor first.`);
+                  } else {
+                    setMetaConfigNotice('✓ All active product photos are already public URLs!');
+                  }
+                } finally {
+                  setMigratingPhotos(false);
+                }
+              };
+
               // Helper to generate test WhatsApp messages
               const getSimulatedWaText = () => {
                 const cleanPhone = (testWaPhone || '9343207515').replace(/\D/g, '').slice(-10);
@@ -6918,9 +6974,19 @@ export default function App() {
                           📦 Meta Commerce Catalog Feed ({metaPreviewStats.items.length} Active Weight Variants)
                         </strong>
                         {metaPreviewStats.inlineBase64SkippedCount > 0 && (
-                          <span style={{ fontSize: '0.74rem', background: '#FEF3C7', color: '#92400E', padding: '4px 10px', borderRadius: '6px', fontWeight: '700' }}>
-                            ⚠️ {metaPreviewStats.inlineBase64SkippedCount} base64 photo(s) skipped — run Section 13 Storage SQL for public HTTPS URLs
-                          </span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: '0.74rem', background: '#FEF3C7', color: '#92400E', padding: '4px 10px', borderRadius: '6px', fontWeight: '700' }}>
+                              ⚠️ {metaPreviewStats.inlineBase64SkippedCount} inline photo(s) need public HTTPS URLs
+                            </span>
+                            <button
+                              type="button"
+                              disabled={migratingPhotos}
+                              onClick={handleMigrateInlinePhotosToCloud}
+                              style={{ background: '#B45309', color: '#fff', border: 'none', padding: '5px 10px', borderRadius: '6px', fontSize: '0.74rem', fontWeight: '800', cursor: migratingPhotos ? 'wait' : 'pointer' }}
+                            >
+                              {migratingPhotos ? '⏳ Uploading...' : '☁️ Auto-Fix & Upload to Cloud URLs'}
+                            </button>
+                          </div>
                         )}
                       </div>
 
@@ -6980,13 +7046,24 @@ export default function App() {
                           <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
                             CAPI RELAY ENDPOINT (OPTIONAL SERVER DEDUP)
                           </label>
-                          <input
-                            type="text"
-                            value={metaSuiteConfig.capiEndpoint}
-                            onChange={e => setMetaSuiteConfig({ ...metaSuiteConfig, capiEndpoint: e.target.value })}
-                            placeholder="https://xhxepdlaqifqtfoaqrae.supabase.co/functions/v1/meta-capi"
-                            style={{ width: '100%', boxSizing: 'border-box', padding: '9px 10px', borderRadius: '8px', border: '1.5px solid #CBD5E1', fontSize: '0.82rem' }}
-                          />
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            <input
+                              type="text"
+                              value={metaSuiteConfig.capiEndpoint}
+                              onChange={e => setMetaSuiteConfig({ ...metaSuiteConfig, capiEndpoint: e.target.value })}
+                              placeholder="https://xhxepdlaqifqtfoaqrae.supabase.co/functions/v1/meta-capi"
+                              style={{ flex: 1, boxSizing: 'border-box', padding: '9px 10px', borderRadius: '8px', border: '1.5px solid #CBD5E1', fontSize: '0.82rem' }}
+                            />
+                            {!metaSuiteConfig.capiEndpoint && (
+                              <button
+                                type="button"
+                                onClick={() => setMetaSuiteConfig({ ...metaSuiteConfig, capiEndpoint: 'https://xhxepdlaqifqtfoaqrae.supabase.co/functions/v1/meta-capi' })}
+                                style={{ background: '#EFF6FF', color: '#1E40AF', border: '1px solid #93C5FD', borderRadius: '8px', padding: '0 10px', fontSize: '0.72rem', fontWeight: '800', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                              >
+                                ⚡ Fill CAPI URL
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <div>
                           <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
