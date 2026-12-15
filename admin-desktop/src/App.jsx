@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import QRCode from 'qrcode';
 import {
   isSupabaseConfigured,
@@ -31,9 +31,27 @@ import {
   fetchCorporateLeadsFromSupabase,
   fetchStoreConfigFromSupabase,
   saveStoreConfigToSupabase,
+  uploadProductImageToSupabase,
   DEFAULT_PICKUP_SLOTS,
   normalizeProductImages
 } from './services/supabaseClient';
+import {
+  captureAttributionFromUrl,
+  getStoredAttribution,
+  configureMetaTracking,
+  getMetaTrackingConfig,
+  trackMetaEvent,
+  trackViewContent,
+  trackAddToCart,
+  trackInitiateCheckout,
+  trackPurchase,
+  trackLead
+} from './services/metaTracking';
+import {
+  generateMetaCatalogXML,
+  generateMetaCatalogCSV,
+  expandCatalogToMetaItems
+} from './services/metaCatalog';
 
 // OFFICIAL GOOGLE FORM CONFIGURATION (HEADLESS SYNC TO GOOGLE SHEETS)
 const GOOGLE_FORM_ACTION_URL = 'https://docs.google.com/forms/d/e/1FAIpQLSfLHmLxHakS6sZEO4ypQtkdHPzeCwg3D8LRhTYA3t74-EmUMA/formResponse';
@@ -823,8 +841,25 @@ export default function App() {
   const [testWaDriverName, setTestWaDriverName] = useState('Ramesh Kumar');
   const [testWaDriverPhone, setTestWaDriverPhone] = useState('9876543210');
   const [testGenSku, setTestGenSku] = useState('RAGI-WALNUT');
+  const [testGenWeight, setTestGenWeight] = useState('DEFAULT');
+  const [testGenAutoAdd, setTestGenAutoAdd] = useState(true);
   const [testGenSource, setTestGenSource] = useState('INSTAGRAM');
   const [copyLinkNotice, setCopyLinkNotice] = useState('');
+  const [isUploadingMedia, setIsUploadingMedia] = useState(false);
+
+  // Meta Suite (Pixel, CAPI & Catalog) Config
+  const [metaSuiteConfig, setMetaSuiteConfig] = useState(() => {
+    const initial = getMetaTrackingConfig();
+    return {
+      pixelId: initial.pixelId || '',
+      capiEndpoint: initial.capiEndpoint || '',
+      testEventCode: initial.testEventCode || '',
+      storeBaseUrl: 'https://theladdustory.in'
+    };
+  });
+  const [metaConfigSaving, setMetaConfigSaving] = useState(false);
+  const [metaConfigNotice, setMetaConfigNotice] = useState('');
+  const deepLinkAppliedRef = useRef(false);
 
   // Orders Store (Supabase PostgreSQL is primary)
   const [orders, setOrders] = useState(() => {
@@ -879,23 +914,89 @@ export default function App() {
     } catch (e) {}
   }, []);
 
-  // Omnichannel Deep-Link & Referral Traffic Tracker
+  // Configure Meta Pixel / CAPI whenever metaSuiteConfig updates (Customer storefront only)
+  useEffect(() => {
+    configureMetaTracking(metaSuiteConfig);
+  }, [metaSuiteConfig.pixelId, metaSuiteConfig.capiEndpoint, metaSuiteConfig.testEventCode]);
+
+  // Omnichannel Deep-Link, Attribution & Auto-Add Tracker
   useEffect(() => {
     try {
+      const attr = captureAttributionFromUrl();
       const params = new URLSearchParams(window.location.search);
       const source = params.get('source') || params.get('utm_source') || params.get('ref');
       if (source) {
         const cleanSource = source.trim().toUpperCase();
         setTrafficSource(cleanSource);
         sessionStorage.setItem('tls_traffic_source', cleanSource);
+      } else if (attr && attr.source) {
+        setTrafficSource(attr.source);
       } else {
         const savedSource = sessionStorage.getItem('tls_traffic_source');
         if (savedSource) setTrafficSource(savedSource);
       }
 
       const sku = params.get('sku');
+      const weightParam = (params.get('weight') || '').trim();
+      const autoAddParam = (params.get('add') || '').trim();
       if (sku) {
-        setHighlightedSku(sku.trim().toUpperCase());
+        const upperSku = sku.trim().toUpperCase();
+        setHighlightedSku(upperSku);
+
+        const matchedProd = products.find(
+          (p) => p && p.isActive !== false && (p.sku?.toUpperCase() === upperSku || p.id === upperSku)
+        );
+        if (matchedProd) {
+          const opts = getProductWeightOptions(matchedProd);
+          let chosenOpt = opts[0];
+          if (weightParam) {
+            const normW = weightParam.toLowerCase().replace(/\s+/g, '');
+            const foundOpt = opts.find((o) => String(o.weight).toLowerCase().replace(/\s+/g, '') === normW);
+            if (foundOpt) {
+              chosenOpt = foundOpt;
+              setSelectedWeights((prev) => ({ ...prev, [matchedProd.sku]: foundOpt.key }));
+            }
+          }
+
+          if (!isStaffUrl) {
+            trackViewContent(matchedProd, chosenOpt?.weight || '', chosenOpt?.price || matchedProd.p500);
+          }
+
+          if ((autoAddParam === '1' || autoAddParam === 'true') && !deepLinkAppliedRef.current && matchedProd.stockStatus !== 'OUT_OF_STOCK' && chosenOpt && !isStaffUrl) {
+            deepLinkAppliedRef.current = true;
+            const cartKey = `${matchedProd.sku}-${chosenOpt.weight}`;
+            setCart((prev) => {
+              if (prev.some((i) => i.cartKey === cartKey)) return prev;
+              return [
+                ...prev,
+                {
+                  cartKey,
+                  sku: matchedProd.sku,
+                  name: matchedProd.name,
+                  packLabel: chosenOpt.label,
+                  cleanWeight: chosenOpt.weight,
+                  unitPrice: chosenOpt.price,
+                  image: matchedProd.image,
+                  qty: 1
+                }
+              ];
+            });
+            trackAddToCart({
+              sku: matchedProd.sku,
+              name: matchedProd.name,
+              cleanWeight: chosenOpt.weight,
+              unitPrice: chosenOpt.price,
+              qty: 1
+            });
+            setAddedToast(`${matchedProd.name} (${chosenOpt.weight}) added to your order!`);
+            setTimeout(() => setAddedToast(''), 2500);
+          }
+
+          setTimeout(() => {
+            const el = document.getElementById(`product-${matchedProd.sku}`);
+            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }, 380);
+        }
       }
 
       const tab = params.get('tab');
@@ -1094,6 +1195,9 @@ export default function App() {
         if (cfg && Array.isArray(cfg.pickupSlots) && cfg.pickupSlots.length > 0) {
           setPickupSlots(cfg.pickupSlots);
           try { localStorage.setItem('tls_pickup_slots_db', JSON.stringify(cfg.pickupSlots)); } catch(e) {}
+        }
+        if (cfg && cfg.metaSuite && typeof cfg.metaSuite === 'object') {
+          setMetaSuiteConfig(prev => ({ ...prev, ...cfg.metaSuite }));
         }
       });
 
@@ -1608,6 +1712,10 @@ export default function App() {
         image: product.image,
         qty: 1 
       }]);
+    }
+
+    if (!isStaffUrl) {
+      trackAddToCart({ sku: product.sku, name: product.name, cleanWeight, unitPrice, qty: 1 });
     }
 
     setAddedToast(`${product.name} (${cleanWeight}) added!`);
@@ -2223,6 +2331,9 @@ export default function App() {
     }
 
     // Open Confirmation Modal to ask if customer wants to add more items
+    if (!isStaffUrl) {
+      trackInitiateCheckout(cart, cartTotal);
+    }
     setShowConfirmOrderModal(true);
   };
 
@@ -2247,6 +2358,11 @@ export default function App() {
           ? (note ? `${pickupLoc} [Note: ${note}]` : pickupLoc)
           : custAddress.trim());
 
+    const attrData = getStoredAttribution();
+    const attrTag = (attrData && (attrData.utmCampaign || attrData.fbclid))
+      ? ` [AD_ATTR: ${[attrData.source, attrData.utmCampaign, attrData.fbclid ? 'fbclid' : ''].filter(Boolean).join('|')}]`
+      : '';
+
     const newOrder = {
       orderId,
       time: new Date().toLocaleDateString('en-US', { month: '2-digit', day: '2-digit', year: '2-digit' }) + ', ' + new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }),
@@ -2258,7 +2374,7 @@ export default function App() {
       name: custName.trim(),
       phone: cleanPhone,
       address: resolvedAddress,
-      notes: isPorter ? `[PORTER DELIVERY (PAID)] Address: ${custAddress.trim()}` : (fulfillmentType === 'PICKUP' ? `[STORE PICKUP] Note: ${note}` : ''),
+      notes: (isPorter ? `[PORTER DELIVERY (PAID)] Address: ${custAddress.trim()}` : (fulfillmentType === 'PICKUP' ? `[STORE PICKUP] Note: ${note}` : '')) + attrTag,
       items: cart.map(i => ({
         sku: i.sku,
         name: i.name,
@@ -2297,6 +2413,10 @@ export default function App() {
       await insertOrderToSupabase(newOrder);
     } catch (sbErr) {
       console.warn('[Supabase] Order insert notice:', sbErr);
+    }
+
+    if (!isStaffUrl) {
+      trackPurchase(newOrder, updatedProfile);
     }
 
     // Broadcast immediately in Real-Time to all Staff & Customer devices (0ms delay)
@@ -2356,6 +2476,9 @@ export default function App() {
 
     try {
       await insertCorporateLeadToSupabase(leadPayload);
+      if (!isStaffUrl) {
+        trackLead(leadPayload);
+      }
       setCorporateSuccessMsg('✨ Thank you! Your corporate gifting request has been recorded. Our chef will contact you shortly.');
       
       // WhatsApp quick message
@@ -2465,6 +2588,9 @@ export default function App() {
       if (cfg && Array.isArray(cfg.pickupSlots) && cfg.pickupSlots.length > 0) {
         setPickupSlots(cfg.pickupSlots);
         try { localStorage.setItem('tls_pickup_slots_db', JSON.stringify(cfg.pickupSlots)); } catch (e) {}
+      }
+      if (cfg && cfg.metaSuite && typeof cfg.metaSuite === 'object') {
+        setMetaSuiteConfig(prev => ({ ...prev, ...cfg.metaSuite }));
       }
       setIsCloudSynced(true);
       setLastSyncTime(new Date().toLocaleTimeString());
@@ -2779,39 +2905,48 @@ export default function App() {
             onChange={async (e) => {
               const files = Array.from(e.target.files || []);
               if (files.length === 0) return;
-              const compressedList = [];
-              for (const f of files) {
-                const cUrl = await compressImageFile(f, 800, 0.82);
-                if (cUrl) compressedList.push(cUrl);
+              setIsUploadingMedia(true);
+              try {
+                const uploadedOrCompressed = [];
+                for (const f of files) {
+                  const cUrl = await compressImageFile(f, 800, 0.82);
+                  if (!cUrl) continue;
+                  // Upload to Supabase Storage ('product-images') for public https:// URLs required by Meta Catalog, falling back cleanly if bucket not yet created
+                  const upRes = await uploadProductImageToSupabase(cUrl, prodObj.sku || 'SKU', f.name);
+                  uploadedOrCompressed.push(upRes && upRes.success && upRes.publicUrl ? upRes.publicUrl : cUrl);
+                }
+                const baseList = (imgs.length === 1 && imgs[0] === 'images/TheLadduStory_Logo.jpg') ? [] : imgs;
+                const merged = [...baseList];
+                uploadedOrCompressed.forEach(c => { if (!merged.includes(c)) merged.push(c); });
+                applyImages(merged);
+              } finally {
+                setIsUploadingMedia(false);
+                e.target.value = '';
               }
-              const baseList = (imgs.length === 1 && imgs[0] === 'images/TheLadduStory_Logo.jpg') ? [] : imgs;
-              const merged = [...baseList];
-              compressedList.forEach(c => { if (!merged.includes(c)) merged.push(c); });
-              applyImages(merged);
-              e.target.value = '';
             }}
           />
 
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
             <button
               type="button"
+              disabled={isUploadingMedia}
               onClick={() => document.getElementById(fileInputId)?.click()}
               style={{
-                background: '#4A121E',
+                background: isUploadingMedia ? '#94A3B8' : '#4A121E',
                 color: '#fff',
                 border: 'none',
                 padding: '8px 14px',
                 borderRadius: '8px',
                 fontWeight: '800',
                 fontSize: '0.78rem',
-                cursor: 'pointer',
+                cursor: isUploadingMedia ? 'wait' : 'pointer',
                 display: 'flex',
                 alignItems: 'center',
                 gap: '6px',
                 boxShadow: '0 2px 6px rgba(74, 18, 30, 0.25)'
               }}
             >
-              📁 + Add Photos from Folder (Multi-Select)
+              {isUploadingMedia ? '⏳ Uploading Photos...' : '📁 + Add Photos from Folder (Multi-Select)'}
             </button>
 
             <button
@@ -3582,7 +3717,12 @@ export default function App() {
                       {/* Product Multi-Image Gallery */}
                       <div
                         style={{ position: 'relative', height: '195px', background: '#FFF8F0', overflow: 'hidden', cursor: 'pointer' }}
-                        onClick={() => setLightboxState({ product, index: activeImgIdx })}
+                        onClick={() => {
+                          if (!isStaffUrl) {
+                            trackViewContent(product, currentOpt?.weight || '', price);
+                          }
+                          setLightboxState({ product, index: activeImgIdx });
+                        }}
                         title="Click to zoom & view all product photos"
                       >
                         <img 
@@ -6345,7 +6485,54 @@ export default function App() {
             {adminSection === 'social' && (() => {
               const currentOrigin = typeof window !== 'undefined' ? window.location.origin + window.location.pathname.replace(/\/index\.html$/, '') : 'https://theladdustory.in';
               const cleanBaseUrl = currentOrigin.endsWith('/') ? currentOrigin.slice(0, -1) : currentOrigin;
-              const generatedTestUrl = `${cleanBaseUrl}/?source=${testGenSource.toLowerCase()}&sku=${testGenSku}`;
+              const catalogSiteUrl = (metaSuiteConfig.storeBaseUrl || 'https://theladdustory.in').replace(/\/+$/, '');
+              const weightQuery = testGenWeight && testGenWeight !== 'DEFAULT' ? `&weight=${encodeURIComponent(testGenWeight)}` : '';
+              const addQuery = testGenAutoAdd ? '&add=1' : '';
+              const generatedTestUrl = `${cleanBaseUrl}/?source=${testGenSource.toLowerCase()}&sku=${testGenSku}${weightQuery}${addQuery}`;
+              const metaPreviewStats = expandCatalogToMetaItems(products, catalogSiteUrl);
+              const staticFeedUrl = `${catalogSiteUrl}/meta-catalog.xml`;
+              const liveEdgeFeedUrl = 'https://xhxepdlaqifqtfoaqrae.supabase.co/functions/v1/meta-catalog-feed';
+
+              const handleDownloadMetaFeed = (format) => {
+                if (format === 'xml') {
+                  const { xml, count } = generateMetaCatalogXML(products, catalogSiteUrl);
+                  const blob = new Blob([xml], { type: 'application/xml;charset=utf-8' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `theladdustory-meta-catalog-${new Date().toISOString().slice(0, 10)}.xml`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                  setMetaConfigNotice(`✓ Downloaded Meta XML feed (${count} active weight variants).`);
+                } else {
+                  const { csv, count } = generateMetaCatalogCSV(products, catalogSiteUrl);
+                  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `theladdustory-meta-catalog-${new Date().toISOString().slice(0, 10)}.csv`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                  setMetaConfigNotice(`✓ Downloaded Meta CSV feed (${count} active weight variants).`);
+                }
+              };
+
+              const handleSaveMetaConfig = async (e) => {
+                e.preventDefault();
+                setMetaConfigSaving(true);
+                setMetaConfigNotice('');
+                try {
+                  configureMetaTracking(metaSuiteConfig);
+                  const res = await saveStoreConfigToSupabase({ metaSuite: metaSuiteConfig });
+                  if (res && res.success) {
+                    setMetaConfigNotice('✓ Saved Meta Pixel & CAPI config to Supabase (synced across all devices).');
+                  } else {
+                    setMetaConfigNotice('✓ Saved locally in browser (connect Supabase to sync across devices).');
+                  }
+                } finally {
+                  setMetaConfigSaving(false);
+                }
+              };
 
               // Helper to generate test WhatsApp messages
               const getSimulatedWaText = () => {
@@ -6613,7 +6800,7 @@ export default function App() {
                       Create smart links for your Instagram bio, Facebook posts, or WhatsApp statuses that automatically route customers to the chosen product and record attribution.
                     </p>
 
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', marginBottom: '14px' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '14px', marginBottom: '14px' }}>
                       <div>
                         <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: '800', color: '#4A121E', marginBottom: '4px' }}>
                           CHOOSE TARGET PRODUCT
@@ -6633,6 +6820,24 @@ export default function App() {
 
                       <div>
                         <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: '800', color: '#4A121E', marginBottom: '4px' }}>
+                          TARGET WEIGHT VARIANT
+                        </label>
+                        <select
+                          value={testGenWeight}
+                          onChange={e => setTestGenWeight(e.target.value)}
+                          style={{ width: '100%', padding: '10px 12px', borderRadius: '8px', border: '1.5px solid #CBD5E1', fontSize: '0.88rem', background: '#FFFFFF' }}
+                        >
+                          <option value="DEFAULT">Default MOQ Weight</option>
+                          <option value="250g">250g Pack</option>
+                          <option value="500g">500g Pack</option>
+                          <option value="1 Kg">1 Kg Pack</option>
+                          <option value="100g">100g (Makhana)</option>
+                          <option value="200g">200g (Savory)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: '800', color: '#4A121E', marginBottom: '4px' }}>
                           CHOOSE PROMOTION CHANNEL (ATTRIBUTION)
                         </label>
                         <select
@@ -6642,11 +6847,23 @@ export default function App() {
                         >
                           <option value="INSTAGRAM">Instagram (Reel / Bio / Story)</option>
                           <option value="FACEBOOK">Facebook (Group Post / Page)</option>
+                          <option value="META_SHOP">Instagram / FB Shop Tag</option>
                           <option value="WHATSAPP">WhatsApp (Status / Community Broadcast)</option>
                           <option value="YOUTUBE">YouTube (Shorts / Description)</option>
                           <option value="CORPORATE_EMAIL">Corporate Email Pitch</option>
                         </select>
                       </div>
+                    </div>
+
+                    <div style={{ marginBottom: '12px' }}>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '0.82rem', fontWeight: '700', color: '#4A121E', cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={testGenAutoAdd}
+                          onChange={e => setTestGenAutoAdd(e.target.checked)}
+                        />
+                        <span>Auto-add 1 unit of this SKU to customer's cart when link opens (&add=1)</span>
+                      </label>
                     </div>
 
                     <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -6676,6 +6893,132 @@ export default function App() {
                         🚀 Test Link in New Tab
                       </a>
                     </div>
+                  </div>
+
+                  {/* SECTION 3.5: META SUITE, COMMERCE CATALOG & CONVERSIONS API (CAPI) */}
+                  <div style={{ background: '#EFF6FF', border: '1.5px solid #BFDBFE', borderRadius: '16px', padding: '22px', marginBottom: '28px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
+                      <div>
+                        <h4 style={{ margin: 0, fontSize: '1.15rem', color: '#1E3A8A', fontWeight: '800' }}>
+                          🛍️ Meta Suite, Instagram Shop Catalog & Conversions API (CAPI)
+                        </h4>
+                        <p style={{ margin: '4px 0 0', fontSize: '0.82rem', color: '#334155' }}>
+                          Manage your Meta Catalog Feed URL, export Shop CSV/XML, and connect your Meta Pixel ID + Server CAPI relay.
+                        </p>
+                      </div>
+                      <span style={{ background: '#DCFCE7', color: '#166534', padding: '6px 12px', borderRadius: '8px', fontSize: '0.78rem', fontWeight: '800', border: '1px solid #86EFAC' }}>
+                        ✓ Custom Domain Live: {catalogSiteUrl}
+                      </span>
+                    </div>
+
+                    {/* Catalog Feed Export & URLs */}
+                    <div style={{ background: '#FFFFFF', border: '1px solid #DBEAFE', borderRadius: '12px', padding: '16px', marginBottom: '16px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '10px' }}>
+                        <strong style={{ fontSize: '0.88rem', color: '#1E293B' }}>
+                          📦 Meta Commerce Catalog Feed ({metaPreviewStats.items.length} Active Weight Variants)
+                        </strong>
+                        {metaPreviewStats.inlineBase64SkippedCount > 0 && (
+                          <span style={{ fontSize: '0.74rem', background: '#FEF3C7', color: '#92400E', padding: '4px 10px', borderRadius: '6px', fontWeight: '700' }}>
+                            ⚠️ {metaPreviewStats.inlineBase64SkippedCount} base64 photo(s) skipped — run Section 13 Storage SQL for public HTTPS URLs
+                          </span>
+                        )}
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px', marginBottom: '12px' }}>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
+                            STATIC CATALOG XML URL (READY NOW ON CUSTOM DOMAIN)
+                          </label>
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            <input type="text" readOnly value={staticFeedUrl} style={{ flex: 1, padding: '8px 10px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.8rem', background: '#F8FAFC', fontWeight: '700' }} />
+                            <button type="button" onClick={() => { navigator.clipboard.writeText(staticFeedUrl); setMetaConfigNotice('✓ Static XML Feed URL copied!'); }} style={{ background: '#1E40AF', color: '#fff', border: 'none', padding: '8px 12px', borderRadius: '6px', fontSize: '0.76rem', fontWeight: '800', cursor: 'pointer' }}>Copy</button>
+                          </div>
+                        </div>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
+                            LIVE AUTO-SYNC EDGE FEED URL (HOURLY COMMERCE FETCH)
+                          </label>
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            <input type="text" readOnly value={liveEdgeFeedUrl} style={{ flex: 1, padding: '8px 10px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.8rem', background: '#F8FAFC', fontWeight: '700' }} />
+                            <button type="button" onClick={() => { navigator.clipboard.writeText(liveEdgeFeedUrl); setMetaConfigNotice('✓ Live Edge Function Feed URL copied!'); }} style={{ background: '#1E40AF', color: '#fff', border: 'none', padding: '8px 12px', borderRadius: '6px', fontSize: '0.76rem', fontWeight: '800', cursor: 'pointer' }}>Copy</button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                        <button type="button" onClick={() => handleDownloadMetaFeed('csv')} style={{ background: '#0F766E', color: '#fff', border: 'none', padding: '9px 14px', borderRadius: '8px', fontSize: '0.8rem', fontWeight: '800', cursor: 'pointer' }}>
+                          📥 Download Live Meta CSV Feed
+                        </button>
+                        <button type="button" onClick={() => handleDownloadMetaFeed('xml')} style={{ background: '#4A121E', color: '#fff', border: 'none', padding: '9px 14px', borderRadius: '8px', fontSize: '0.8rem', fontWeight: '800', cursor: 'pointer' }}>
+                          📥 Download Live Meta XML Feed
+                        </button>
+                        <a href="https://business.facebook.com/commerce" target="_blank" rel="noopener noreferrer" style={{ background: '#FFFFFF', color: '#1E40AF', border: '1.5px solid #1E40AF', textDecoration: 'none', padding: '8px 14px', borderRadius: '8px', fontSize: '0.8rem', fontWeight: '800' }}>
+                          ↗ Open Meta Commerce Manager
+                        </a>
+                      </div>
+                    </div>
+
+                    {/* Meta Pixel & CAPI Configuration Form */}
+                    <form onSubmit={handleSaveMetaConfig} style={{ background: '#FFFFFF', border: '1px solid #DBEAFE', borderRadius: '12px', padding: '16px' }}>
+                      <div style={{ fontSize: '0.88rem', fontWeight: '800', color: '#1E293B', marginBottom: '10px' }}>
+                        📡 Meta Pixel & Server Conversions API (CAPI) Settings
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px', marginBottom: '12px' }}>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
+                            META PIXEL ID / DATASET ID
+                          </label>
+                          <input
+                            type="text"
+                            value={metaSuiteConfig.pixelId}
+                            onChange={e => setMetaSuiteConfig({ ...metaSuiteConfig, pixelId: e.target.value })}
+                            placeholder="e.g. 123456789012345"
+                            style={{ width: '100%', boxSizing: 'border-box', padding: '9px 10px', borderRadius: '8px', border: '1.5px solid #CBD5E1', fontSize: '0.85rem', fontWeight: '700' }}
+                          />
+                        </div>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
+                            CAPI RELAY ENDPOINT (OPTIONAL SERVER DEDUP)
+                          </label>
+                          <input
+                            type="text"
+                            value={metaSuiteConfig.capiEndpoint}
+                            onChange={e => setMetaSuiteConfig({ ...metaSuiteConfig, capiEndpoint: e.target.value })}
+                            placeholder="https://xhxepdlaqifqtfoaqrae.supabase.co/functions/v1/meta-capi"
+                            style={{ width: '100%', boxSizing: 'border-box', padding: '9px 10px', borderRadius: '8px', border: '1.5px solid #CBD5E1', fontSize: '0.82rem' }}
+                          />
+                        </div>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: '800', color: '#475569', marginBottom: '4px' }}>
+                            META TEST EVENT CODE (TESTING ONLY)
+                          </label>
+                          <input
+                            type="text"
+                            value={metaSuiteConfig.testEventCode}
+                            onChange={e => setMetaSuiteConfig({ ...metaSuiteConfig, testEventCode: e.target.value })}
+                            placeholder="e.g. TEST12345 (clear when live)"
+                            style={{ width: '100%', boxSizing: 'border-box', padding: '9px 10px', borderRadius: '8px', border: '1.5px solid #CBD5E1', fontSize: '0.82rem' }}
+                          />
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+                        <button
+                          type="submit"
+                          disabled={metaConfigSaving}
+                          style={{ background: '#1E40AF', color: '#FFFFFF', border: 'none', padding: '9px 18px', borderRadius: '8px', fontWeight: '800', fontSize: '0.84rem', cursor: 'pointer' }}
+                        >
+                          {metaConfigSaving ? 'Saving...' : '💾 Save Meta Pixel & CAPI Config'}
+                        </button>
+                        <span style={{ fontSize: '0.76rem', color: '#475569' }}>
+                          Events tracked on customer store (never on ?staff): <code>PageView</code>, <code>ViewContent</code>, <code>AddToCart</code>, <code>InitiateCheckout</code>, <code>Purchase</code>, <code>Lead</code>
+                        </span>
+                      </div>
+                      {metaConfigNotice && (
+                        <div style={{ marginTop: '10px', fontSize: '0.8rem', fontWeight: '700', color: '#065F46', background: '#ECFDF5', padding: '8px 12px', borderRadius: '8px', border: '1px solid #A7F3D0' }}>
+                          {metaConfigNotice}
+                        </div>
+                      )}
+                    </form>
                   </div>
 
                   {/* SECTION 4: OFFICIAL CHANNELS VERIFICATION GRID */}

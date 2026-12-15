@@ -230,4 +230,25 @@ create policy "Allow staff upsert store_settings" on public.store_settings for i
 drop policy if exists "Allow staff update store_settings" on public.store_settings;
 create policy "Allow staff update store_settings" on public.store_settings for update using (true);
 
+-- 13. PUBLIC SUPABASE STORAGE BUCKET FOR META CATALOG & STOREFRONT PRODUCT PHOTOS
+insert into storage.buckets (id, name, public)
+values ('product-images', 'product-images', true)
+on conflict (id) do update set public = true;
+
+drop policy if exists "Public read product-images" on storage.objects;
+create policy "Public read product-images"
+  on storage.objects for select
+  using (bucket_id = 'product-images');
+
+drop policy if exists "Staff upload product-images" on storage.objects;
+create policy "Staff upload product-images"
+  on storage.objects for insert
+  with check (bucket_id = 'product-images');
+
+drop policy if exists "Staff update product-images" on storage.objects;
+create policy "Staff update product-images"
+  on storage.objects for update
+  using (bucket_id = 'product-images');
+
+
 

@@ -483,6 +483,10 @@ export const saveStoreConfigToSupabase = async (partialConfig = {}) => {
         ...(existing.productMeta || {}),
         ...(partialConfig.productMeta || {})
       },
+      metaSuite: {
+        ...(existing.metaSuite || {}),
+        ...(partialConfig.metaSuite || {})
+      },
       updatedAt: new Date().toISOString()
     };
 
@@ -1184,6 +1188,50 @@ export const fetchCorporateLeadsFromSupabase = async (options = {}) => {
     } catch(e) {
       return [];
     }
+  }
+};
+
+/**
+ * Upload compressed product image to Supabase Storage ('product-images' public bucket)
+ * Returns public https:// URL required by Meta Commerce Manager, with safe fallback notice.
+ */
+export const uploadProductImageToSupabase = async (dataUrl, skuHint = 'SKU', fileName = 'photo.jpg') => {
+  if (!supabaseInstance || !dataUrl) {
+    return { success: false, reason: 'NOT_CONFIGURED' };
+  }
+  try {
+    const res = await fetch(dataUrl);
+    const blob = await res.blob();
+    const safeSku = String(skuHint || 'SKU').replace(/[^a-zA-Z0-9_-]/g, '-').toUpperCase();
+    const safeFile = String(fileName || 'photo.jpg').replace(/[^a-zA-Z0-9._-]/g, '-').replace(/\.(png|webp|jpeg|jpg)$/i, '') + '.jpg';
+    const objectPath = `${safeSku}/${Date.now()}_${safeFile}`;
+
+    const { error: uploadErr } = await supabaseInstance
+      .storage
+      .from('product-images')
+      .upload(objectPath, blob, {
+        contentType: blob.type || 'image/jpeg',
+        cacheControl: '31536000',
+        upsert: true
+      });
+
+    if (uploadErr) {
+      console.warn('[Supabase Storage] product-images upload notice (using inline fallback):', uploadErr.message);
+      return { success: false, error: uploadErr.message };
+    }
+
+    const { data: pubData } = supabaseInstance
+      .storage
+      .from('product-images')
+      .getPublicUrl(objectPath);
+
+    if (pubData && pubData.publicUrl) {
+      return { success: true, publicUrl: pubData.publicUrl, objectPath };
+    }
+    return { success: false, error: 'Missing public URL' };
+  } catch (err) {
+    console.warn('[Supabase Storage] upload error:', err);
+    return { success: false, error: err.message };
   }
 };
 
