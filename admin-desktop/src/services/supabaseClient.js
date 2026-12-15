@@ -148,6 +148,30 @@ export const normalizeProductImages = (primaryImage, rawImages) => {
   return list;
 };
 
+export const ORDER_SOURCE_CHANNELS = {
+  INSTAGRAM: { key: 'INSTAGRAM', label: 'Instagram', icon: '📸', bg: '#FFF1F2', color: '#9F1239', border: '#FECDD3' },
+  FACEBOOK: { key: 'FACEBOOK', label: 'Facebook', icon: '📘', bg: '#EFF6FF', color: '#1E40AF', border: '#BFDBFE' },
+  META_SHOP: { key: 'META_SHOP', label: 'Meta Shop / Ad', icon: '🛍️', bg: '#EEF2FF', color: '#3730A3', border: '#C7D2FE' },
+  WHATSAPP: { key: 'WHATSAPP', label: 'WhatsApp', icon: '💬', bg: '#DCFCE7', color: '#15803D', border: '#86EFAC' },
+  YOUTUBE: { key: 'YOUTUBE', label: 'YouTube', icon: '📺', bg: '#FEF2F2', color: '#991B1B', border: '#FECACA' },
+  STAFF_OFFLINE: { key: 'STAFF_OFFLINE', label: 'Phone / Counter', icon: '🖥️', bg: '#FEF3C7', color: '#92400E', border: '#FDE68A' },
+  WEBSITE: { key: 'WEBSITE', label: 'Direct Website', icon: '🌐', bg: '#F1F5F9', color: '#334155', border: '#CBD5E1' }
+};
+
+export const resolveOrderSourceChannel = (channel = '', notes = '') => {
+  const ch = String(channel || '').toUpperCase();
+  const nt = String(notes || '').toUpperCase();
+  const combined = `${ch} ${nt}`;
+
+  if (ch.startsWith('INSTAGRAM') || ch.includes('IG_') || combined.includes('[SOURCE:INSTAGRAM')) return 'INSTAGRAM';
+  if (ch.startsWith('FACEBOOK') || ch.includes('FB_') || combined.includes('[SOURCE:FACEBOOK')) return 'FACEBOOK';
+  if (ch.startsWith('META_') || combined.includes('META_AD') || combined.includes('META_SHOP') || combined.includes('[SOURCE:META')) return 'META_SHOP';
+  if (ch.includes('WHATSAPP') || ch.includes('_WA_') || combined.includes('VIA WHATSAPP')) return 'WHATSAPP';
+  if (ch.startsWith('YOUTUBE') || combined.includes('[SOURCE:YOUTUBE')) return 'YOUTUBE';
+  if (ch.startsWith('STAFF_PHONE') || ch.startsWith('STAFF_COUNTER') || ch === 'PHONE' || ch === 'OFFLINE' || ch === 'COUNTER' || ch === 'WALK_IN') return 'STAFF_OFFLINE';
+  return 'WEBSITE';
+};
+
 const formatOrderFromRow = (order, items = []) => {
   const rawNotes = order.notes || '';
   const isPickup = (order.channel && order.channel.includes('PICKUP')) || rawNotes.includes('PICKUP');
@@ -156,9 +180,11 @@ const formatOrderFromRow = (order, items = []) => {
   const slotMatch = rawNotes.match(/\[PICKUP_SLOT:([^\]]+)\]/);
   const resolvedStatus = statusMatch ? statusMatch[1].trim() : order.order_status;
   const resolvedSlot = slotMatch ? slotMatch[1].trim() : '';
+  const sourceChannel = resolveOrderSourceChannel(order.channel, rawNotes);
   const cleanNotes = rawNotes
     .replace(/\[STATUS:[^\]]+\]/g, '')
     .replace(/\[PICKUP_SLOT:[^\]]+\]/g, '')
+    .replace(/\[SOURCE:[^\]]+\]/g, '')
     .trim();
 
   return {
@@ -168,6 +194,7 @@ const formatOrderFromRow = (order, items = []) => {
       hour: 'numeric', minute: '2-digit', hour12: true
     }),
     channel: order.channel || 'ONLINE_STORE',
+    sourceChannel,
     fulfillmentType: isPorter ? 'PORTER' : (isPickup ? 'PICKUP' : 'DELIVERY'),
     name: order.customer_name,
     phone: order.customer_phone,
@@ -290,11 +317,16 @@ export const insertOrderToSupabase = async (order) => {
   try {
     const isPorter = order.fulfillmentType === 'PORTER' || (order.channel && order.channel.includes('PORTER'));
     const isPickup = order.fulfillmentType === 'PICKUP';
-    const fulfillmentLabel = isPorter ? (order.channel || 'DOORSTEP_PORTER') : (isPickup ? 'STORE_PICKUP' : (order.channel || 'ONLINE_STORE'));
+    const defaultChannel = isPorter ? 'DOORSTEP_PORTER' : (isPickup ? 'STORE_PICKUP' : 'ONLINE_STORE');
+    const fulfillmentLabel = (order.channel && String(order.channel).trim())
+      ? String(order.channel).trim().toUpperCase()
+      : defaultChannel;
+    const sourceCh = order.sourceChannel || resolveOrderSourceChannel(fulfillmentLabel, order.notes || '');
+    const sourceTag = `[SOURCE:${sourceCh}]`;
     const slotTag = order.pickupSlot ? `[PICKUP_SLOT:${order.pickupSlot}]` : '';
     const enrichedNotes = isPorter
-      ? `[PORTER DELIVERY] ${order.notes || ''}`.trim()
-      : (isPickup ? `[PICKUP AT KITCHEN] ${slotTag} ${order.notes || ''}`.trim() : `${slotTag} ${order.notes || ''}`.trim());
+      ? `[PORTER DELIVERY] ${sourceTag} ${order.notes || ''}`.trim()
+      : (isPickup ? `[PICKUP AT KITCHEN] ${sourceTag} ${slotTag} ${order.notes || ''}`.trim() : `${sourceTag} ${slotTag} ${order.notes || ''}`.trim());
 
     // 1. Insert order record
     const { error: orderErr } = await supabaseInstance

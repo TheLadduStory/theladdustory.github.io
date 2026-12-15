@@ -32,6 +32,8 @@ import {
   fetchStoreConfigFromSupabase,
   saveStoreConfigToSupabase,
   uploadProductImageToSupabase,
+  ORDER_SOURCE_CHANNELS,
+  resolveOrderSourceChannel,
   DEFAULT_PICKUP_SLOTS,
   normalizeProductImages
 } from './services/supabaseClient';
@@ -879,6 +881,7 @@ export default function App() {
   });
 
   const [filterStatus, setFilterStatus] = useState('ALL');
+  const [channelFilter, setChannelFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
 
@@ -2045,11 +2048,15 @@ export default function App() {
 
       const channelPrefix = staffOrderChannel === 'WHATSAPP'
         ? 'STAFF_WHATSAPP'
-        : (staffOrderChannel === 'PHONE' ? 'STAFF_PHONE' : 'STAFF_COUNTER');
+        : staffOrderChannel === 'INSTAGRAM_DM'
+          ? 'INSTAGRAM_DM'
+          : staffOrderChannel === 'FACEBOOK_MSG'
+            ? 'FACEBOOK_MSG'
+            : (staffOrderChannel === 'PHONE' ? 'STAFF_PHONE' : 'STAFF_COUNTER');
 
-      const fullChannel = staffOrderFulfillment === 'PORTER'
-        ? `${channelPrefix}_PORTER`
-        : channelPrefix;
+      const fullChannel = `${channelPrefix}_${staffOrderFulfillment === 'PORTER' ? 'PORTER' : 'PICKUP'}`;
+      const staffNotesText = `[Staff Order via ${staffOrderChannel}] ${staffOrderNotes ? staffOrderNotes.trim() : ''}`.trim();
+      const sourceChannel = resolveOrderSourceChannel(fullChannel, staffNotesText);
 
       const itemsSummaryString = staffOrderItems.map(it => `${it.qty}x ${it.name} (${it.cleanWeight || it.packLabel})`).join(', ');
 
@@ -2064,10 +2071,11 @@ export default function App() {
         paymentStatus: staffOrderPaymentStatus,
         paymentMethod: staffOrderPaymentMethod,
         channel: fullChannel,
+        sourceChannel,
         fulfillmentType: staffOrderFulfillment,
         isPorter: staffOrderFulfillment === 'PORTER',
         status: 'RECEIVED',
-        notes: `[Staff Order via ${staffOrderChannel}] ${staffOrderNotes ? staffOrderNotes.trim() : ''}`.trim(),
+        notes: staffNotesText,
         date: new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
         time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
         timestamp: new Date().toISOString()
@@ -2255,10 +2263,11 @@ export default function App() {
 
   // Export Orders to CSV (Google Sheets / Excel Backup Ledger)
   const exportOrdersToCsv = () => {
-    const headers = ['OrderID', 'CreatedAt', 'Channel', 'CustomerName', 'CustomerPhone', 'CustomerAddress', 'Items', 'TotalAmount', 'PaymentMethod', 'OrderStatus'];
+    const headers = ['OrderID', 'CreatedAt', 'SourceChannel', 'FulfillmentChannel', 'CustomerName', 'CustomerPhone', 'CustomerAddress', 'Items', 'TotalAmount', 'PaymentMethod', 'OrderStatus'];
     const rows = orders.map(o => [
       `"${o.orderId}"`,
       `"${o.time}"`,
+      `"${o.sourceChannel || resolveOrderSourceChannel(o.channel, o.notes)}"`,
       `"${o.channel || 'ONLINE_STORE'}"`,
       `"${(o.name || '').replace(/"/g, '""')}"`,
       `"${o.phone}"`,
@@ -2364,18 +2373,23 @@ export default function App() {
       ? ` [AD_ATTR: ${[attrData.source, attrData.utmCampaign, attrData.fbclid ? 'fbclid' : ''].filter(Boolean).join('|')}]`
       : '';
 
+    const resolvedChannel = trafficSource
+      ? `${trafficSource}_${isPorter ? 'PORTER' : (fulfillmentType === 'PICKUP' ? 'PICKUP' : 'STORE')}`
+      : (isPorter ? 'DOORSTEP_PORTER' : (fulfillmentType === 'PICKUP' ? 'STORE_PICKUP' : 'ONLINE_STORE'));
+    const resolvedNotes = (isPorter ? `[PORTER DELIVERY (PAID)] Address: ${custAddress.trim()}` : (fulfillmentType === 'PICKUP' ? `[STORE PICKUP] Note: ${note}` : '')) + attrTag;
+    const sourceChannel = resolveOrderSourceChannel(resolvedChannel, resolvedNotes);
+
     const newOrder = {
       orderId,
       time: new Date().toLocaleDateString('en-US', { month: '2-digit', day: '2-digit', year: '2-digit' }) + ', ' + new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }),
-      channel: trafficSource
-        ? `${trafficSource}_${isPorter ? 'PORTER' : (fulfillmentType === 'PICKUP' ? 'PICKUP' : 'STORE')}`
-        : (isPorter ? 'DOORSTEP_PORTER' : (fulfillmentType === 'PICKUP' ? 'STORE_PICKUP' : 'ONLINE_STORE')),
+      channel: resolvedChannel,
+      sourceChannel,
       fulfillmentType: isPorter ? 'PORTER' : fulfillmentType,
       pickupSlot: chosenSlot,
       name: custName.trim(),
       phone: cleanPhone,
       address: resolvedAddress,
-      notes: (isPorter ? `[PORTER DELIVERY (PAID)] Address: ${custAddress.trim()}` : (fulfillmentType === 'PICKUP' ? `[STORE PICKUP] Note: ${note}` : '')) + attrTag,
+      notes: resolvedNotes,
       items: cart.map(i => ({
         sku: i.sku,
         name: i.name,
@@ -3052,6 +3066,9 @@ export default function App() {
 
   const filteredOrders = orders.filter(o => {
     if (filterStatus !== 'ALL' && o.status !== filterStatus) return false;
+    if (paymentFilter === 'PAID' && o.paymentStatus !== 'PAID') return false;
+    if (paymentFilter === 'PENDING' && o.paymentStatus === 'PAID') return false;
+    if (channelFilter !== 'ALL' && (o.sourceChannel || resolveOrderSourceChannel(o.channel, o.notes)) !== channelFilter) return false;
     if (!cleanSearch) return true;
 
     const oId = (o.orderId || '').toLowerCase();
@@ -5105,6 +5122,49 @@ export default function App() {
                       ))}
                     </div>
 
+                    {/* Source Channel Filter & Live Revenue Breakdown */}
+                    <div style={{ display: 'flex', gap: '8px', marginBottom: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
+                      <span style={{ fontSize: '0.78rem', fontWeight: '800', color: '#475569' }}>SOURCE CHANNEL:</span>
+                      <button
+                        onClick={() => setChannelFilter('ALL')}
+                        style={{
+                          padding: '4px 10px',
+                          borderRadius: '16px',
+                          border: channelFilter === 'ALL' ? '2px solid #4A121E' : '1px solid #CBD5E1',
+                          background: channelFilter === 'ALL' ? '#4A121E' : '#fff',
+                          color: channelFilter === 'ALL' ? '#fff' : '#475569',
+                          fontWeight: '800',
+                          fontSize: '0.75rem',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        All Channels ({orders.length})
+                      </button>
+                      {Object.values(ORDER_SOURCE_CHANNELS).map(chMeta => {
+                        const matching = orders.filter(o => (o.sourceChannel || resolveOrderSourceChannel(o.channel, o.notes)) === chMeta.key);
+                        const rev = matching.reduce((sum, o) => sum + Number(o.total || 0), 0);
+                        const isSel = channelFilter === chMeta.key;
+                        return (
+                          <button
+                            key={chMeta.key}
+                            onClick={() => setChannelFilter(chMeta.key)}
+                            style={{
+                              padding: '4px 10px',
+                              borderRadius: '16px',
+                              border: isSel ? `2px solid ${chMeta.color}` : `1px solid ${chMeta.border}`,
+                              background: isSel ? chMeta.bg : '#fff',
+                              color: chMeta.color,
+                              fontWeight: '800',
+                              fontSize: '0.75rem',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            {chMeta.icon} {chMeta.label} ({matching.length}{rev > 0 ? ` • ₹${rev.toLocaleString('en-IN')}` : ''})
+                          </button>
+                        );
+                      })}
+                    </div>
+
                     <div style={{ display: 'flex', gap: '8px', marginBottom: '18px', overflowX: 'auto', paddingBottom: '4px' }}>
                       {['ALL', 'RECEIVED', 'PREPARING', 'PACKED', 'READY FOR PICKUP', 'ORDER PICKED UP', 'OUT FOR DELIVERY', 'DELIVERED'].map(st => {
                         const count = st === 'ALL' ? orders.length : orders.filter(o => o.status === st).length;
@@ -5143,7 +5203,8 @@ export default function App() {
                         {filteredOrders.map(o => {
                           const isOrderPorter = o.fulfillmentType === 'PORTER' || (o.channel && o.channel.includes('PORTER')) || (o.notes && o.notes.includes('PORTER'));
                           const isOrderPickup = o.fulfillmentType === 'PICKUP' || (o.channel && o.channel.includes('PICKUP'));
-                          const isWhatsApp = o.channel === 'WHATSAPP' || (o.channel && o.channel.includes('WHATSAPP'));
+                          const srcKey = o.sourceChannel || resolveOrderSourceChannel(o.channel, o.notes);
+                          const srcMeta = ORDER_SOURCE_CHANNELS[srcKey] || ORDER_SOURCE_CHANNELS.WEBSITE;
 
                           return (
                             <div key={o.orderId} style={{ background: '#fff', borderRadius: '16px', border: '1px solid #E2E8F0', padding: '18px', boxShadow: '0 4px 12px rgba(0,0,0,0.03)' }}>
@@ -5155,6 +5216,10 @@ export default function App() {
 
                               {/* Order Channel & Fulfillment Badges */}
                               <div style={{ display: 'flex', gap: '6px', marginBottom: '10px', flexWrap: 'wrap' }}>
+                                <span style={{ background: srcMeta.bg, color: srcMeta.color, border: `1px solid ${srcMeta.border}`, padding: '2px 8px', borderRadius: '12px', fontSize: '0.72rem', fontWeight: '800' }}>
+                                  {srcMeta.icon} {srcMeta.label}
+                                </span>
+
                                 {isOrderPorter ? (
                                   <span style={{ background: '#EFF6FF', color: '#1D4ED8', border: '1px solid #BFDBFE', padding: '2px 8px', borderRadius: '12px', fontSize: '0.72rem', fontWeight: '800' }}>
                                     🚚 PORTER DELIVERY (PAID)
@@ -5168,12 +5233,6 @@ export default function App() {
                                     🛵 DOORSTEP DELIVERY
                                   </span>
                                 ))}
-
-                                {isWhatsApp && (
-                                  <span style={{ background: '#DCFCE7', color: '#15803D', border: '1px solid #86EFAC', padding: '2px 8px', borderRadius: '12px', fontSize: '0.72rem', fontWeight: '800' }}>
-                                    💬 WhatsApp Order
-                                  </span>
-                                )}
                               </div>
 
                               <div style={{ marginBottom: '12px' }}>
@@ -6436,7 +6495,7 @@ export default function App() {
                                 <td style={{ padding: '12px 14px', whiteSpace: 'nowrap' }}>
                                   <div style={{ fontWeight: '700', color: '#1E293B' }}>{dateStr}</div>
                                   <span style={{ display: 'inline-block', background: '#FEF3C7', color: '#92400E', padding: '2px 6px', borderRadius: '4px', fontSize: '0.72rem', fontWeight: '700', marginTop: '2px' }}>
-                                    {lead.traffic_source || lead.trafficSource || 'DIRECT'}
+                                    {lead.source || lead.traffic_source || lead.trafficSource || 'DIRECT'}
                                   </span>
                                 </td>
                                 <td style={{ padding: '12px 14px' }}>
@@ -9254,6 +9313,8 @@ export default function App() {
                         style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid #CBD5E1', fontSize: '0.85rem', fontWeight: '700' }}
                       >
                         <option value="WHATSAPP">💬 WhatsApp Chat Order</option>
+                        <option value="INSTAGRAM_DM">📸 Instagram DM Order</option>
+                        <option value="FACEBOOK_MSG">📘 Facebook Messenger Order</option>
                         <option value="PHONE">📞 Phone Call Order</option>
                         <option value="COUNTER">🏪 Counter / Walk-in Order</option>
                       </select>
