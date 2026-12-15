@@ -5278,7 +5278,10 @@ export default function App() {
                                 const itemSku = firstItem?.sku || (products[0]?.sku || 'RAGI-WALNUT');
                                 const itemName = firstItem?.name || (o.items && o.items.map(it => it.name).join(', ')) || 'Pure Cow Ghee Laddus';
                                 const cleanPatronName = (o.name || '').replace(/\s*(flat|tower|apt|near|house|#|\d+).*$/i, '').replace(/[,.-]+$/, '').trim() || (o.name || 'Patron').trim();
-                                const waReviewDeepLink = `https://theladdustory.github.io/?review=1&order=${encodeURIComponent(o.orderId || o.id || '')}&sku=${encodeURIComponent(itemSku)}&phone=${encodeURIComponent(patronPhone)}&name=${encodeURIComponent(cleanPatronName)}`;
+                                const activeStoreBaseUrl = (typeof window !== 'undefined' && window.location.origin && !/localhost|127\.0\.0\.1/i.test(window.location.origin))
+                                  ? (window.location.origin + window.location.pathname.replace(/\/index\.html$/, '').replace(/\/$/, ''))
+                                  : 'https://theladdustory.in';
+                                const waReviewDeepLink = `${activeStoreBaseUrl}/?review=1&order=${encodeURIComponent(o.orderId || o.id || '')}&sku=${encodeURIComponent(itemSku)}&phone=${encodeURIComponent(patronPhone)}&name=${encodeURIComponent(cleanPatronName)}`;
 
                                 const waReviewText = `Namaste ${cleanPatronName}! 🙏❤️\n\nWe hope you and your family loved the pure Desi Cow Ghee aroma and authentic taste of *${itemName}* from order *#${o.orderId}*!\n\nCould you please take 30 seconds to share your honest review & tasting feedback with our kitchen team? It means the world to our artisanal kitchen:\n\n⭐ *Tap to Rate & Review Your Laddus:*\n${waReviewDeepLink}\n\nYour feedback helps us maintain 100% pure cow ghee & organic jaggery perfection.\n\nWith devotion & gratitude,\n*Team The Laddu Story* 🌿`;
 
@@ -6340,7 +6343,7 @@ export default function App() {
 
             {/* VIEW 5: OMNICHANNEL SOCIAL & WHATSAPP INTERACTIVE TESTING HUB */}
             {adminSection === 'social' && (() => {
-              const currentOrigin = typeof window !== 'undefined' ? window.location.origin + window.location.pathname.replace(/\/index\.html$/, '') : 'https://theladdustory.github.io';
+              const currentOrigin = typeof window !== 'undefined' ? window.location.origin + window.location.pathname.replace(/\/index\.html$/, '') : 'https://theladdustory.in';
               const cleanBaseUrl = currentOrigin.endsWith('/') ? currentOrigin.slice(0, -1) : currentOrigin;
               const generatedTestUrl = `${cleanBaseUrl}/?source=${testGenSource.toLowerCase()}&sku=${testGenSku}`;
 
@@ -6385,7 +6388,7 @@ export default function App() {
                   const sampleSku = 'SATTU-ALMOND';
                   const sampleOrder = 'TLS-WA-32565';
                   const samplePhone = (testWaPhone || '9833964424').replace(/\D/g, '').slice(-10);
-                  const sampleUrl = `https://theladdustory.github.io/?review=1&order=${sampleOrder}&sku=${sampleSku}&phone=${samplePhone}&name=${encodeURIComponent(name || 'Patron')}`;
+                  const sampleUrl = `${cleanBaseUrl}/?review=1&order=${sampleOrder}&sku=${sampleSku}&phone=${samplePhone}&name=${encodeURIComponent(name || 'Patron')}`;
                   return `*Namaste ${name || 'Patron'}! 🙏❤️*\n\n` +
                     `We hope you and your family enjoyed the fresh artisanal laddus from *The Laddu Story*!\n\n` +
                     `As an artisanal kitchen, your feedback means the world to us. Could you take 30 seconds to share your honest tasting review with our kitchen?\n\n` +
