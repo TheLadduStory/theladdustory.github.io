@@ -54,15 +54,17 @@ export const getMetaWeightVariants = (product) => {
   ];
 };
 
-export const expandCatalogToMetaItems = (products = [], baseUrl = DEFAULT_STORE_BASE_URL) => {
+export const expandCatalogToMetaItems = (products = [], baseUrl = DEFAULT_STORE_BASE_URL, options = {}) => {
+  const { includeArchived = false } = options || {};
   const cleanBase = String(baseUrl || DEFAULT_STORE_BASE_URL).replace(/\/+$/, '');
   const fallbackLogo = `${cleanBase}/images/TheLadduStory_Logo.jpg`;
   const items = [];
   let inlineBase64SkippedCount = 0;
 
   (products || [])
-    .filter((p) => p && p.isActive !== false)
+    .filter((p) => p && (includeArchived || p.isActive !== false))
     .forEach((product) => {
+      const isItemActive = product.isActive !== false;
       const rawImgs = Array.isArray(product.images) && product.images.length > 0
         ? product.images
         : [product.image].filter(Boolean);
@@ -107,7 +109,8 @@ export const expandCatalogToMetaItems = (products = [], baseUrl = DEFAULT_STORE_
           additionalImagesList: additionalImages,
           brand: 'The Laddu Story',
           google_product_category: 'Food, Beverages & Tobacco > Food Items > Snack Foods',
-          size: v.weight
+          size: v.weight,
+          status: isItemActive ? 'active' : 'archived'
         });
       });
     });
@@ -142,6 +145,7 @@ export const generateMetaCatalogXML = (products = [], baseUrl = DEFAULT_STORE_BA
 ${extraImagesXml ? `${extraImagesXml}\n` : ''}      <g:brand>${escapeXml(item.brand)}</g:brand>
       <g:condition>${escapeXml(item.condition)}</g:condition>
       <g:availability>${escapeXml(item.availability)}</g:availability>
+      <g:status>${escapeXml(item.status || 'active')}</g:status>
       <g:price>${escapeXml(item.price)}</g:price>
       <g:size>${escapeXml(item.size)}</g:size>
       <g:google_product_category>${escapeXml(item.google_product_category)}</g:google_product_category>
@@ -187,7 +191,8 @@ export const generateMetaCatalogCSV = (products = [], baseUrl = DEFAULT_STORE_BA
     'brand',
     'google_product_category',
     'item_group_id',
-    'size'
+    'size',
+    'status'
   ];
 
   const rows = items.map((item) => headers.map((h) => escapeCsv(item[h])).join(','));

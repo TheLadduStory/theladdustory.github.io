@@ -65,7 +65,6 @@ Deno.serve(async (req) => {
   for (const p of products || []) {
     const meta = productMeta[p.sku] || {};
     const isActive = p.is_active !== undefined ? p.is_active !== false : meta.isActive !== false;
-    if (!isActive) continue;
 
     const rawImgs: string[] = [];
     const candidateImgs = Array.isArray(p.images) && p.images.length > 0
@@ -121,7 +120,8 @@ Deno.serve(async (req) => {
         additionalImgs: extraImgs,
         brand: 'The Laddu Story',
         google_product_category: 'Food, Beverages & Tobacco > Food Items > Snack Foods',
-        size: v.weight
+        size: v.weight,
+        status: isActive ? 'active' : 'archived'
       });
     }
   }
@@ -130,7 +130,7 @@ Deno.serve(async (req) => {
     const headers = [
       'id', 'title', 'description', 'availability', 'condition', 'price',
       'link', 'image_link', 'additional_image_link', 'brand',
-      'google_product_category', 'item_group_id', 'size'
+      'google_product_category', 'item_group_id', 'size', 'status'
     ];
     const rows = items.map((i) => headers.map((h) => escapeCsv(i[h])).join(','));
     return new Response([headers.join(','), ...rows].join('\r\n'), {
@@ -158,6 +158,7 @@ Deno.serve(async (req) => {
 ${extras ? `${extras}\n` : ''}      <g:brand>${escapeXml(item.brand)}</g:brand>
       <g:condition>${escapeXml(item.condition)}</g:condition>
       <g:availability>${escapeXml(item.availability)}</g:availability>
+      <g:status>${escapeXml(item.status || 'active')}</g:status>
       <g:price>${escapeXml(item.price)}</g:price>
       <g:size>${escapeXml(item.size)}</g:size>
       <g:google_product_category>${escapeXml(item.google_product_category)}</g:google_product_category>
