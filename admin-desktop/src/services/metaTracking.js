@@ -7,8 +7,8 @@
 const META_SETTINGS_LS_KEY = 'tls_meta_suite_config';
 
 let currentMetaConfig = {
-  pixelId: import.meta.env?.VITE_META_PIXEL_ID || '',
-  capiEndpoint: import.meta.env?.VITE_META_CAPI_ENDPOINT || '',
+  pixelId: import.meta.env?.VITE_META_PIXEL_ID || '1370264445137342',
+  capiEndpoint: import.meta.env?.VITE_META_CAPI_ENDPOINT || 'https://xhxepdlaqifqtfoaqrae.supabase.co/functions/v1/meta-capi',
   testEventCode: ''
 };
 
@@ -113,8 +113,8 @@ const sha256Hex = async (value) => {
 
 export const configureMetaTracking = (cfg = {}) => {
   currentMetaConfig = {
-    pixelId: (cfg.pixelId !== undefined ? cfg.pixelId : currentMetaConfig.pixelId || '').trim(),
-    capiEndpoint: (cfg.capiEndpoint !== undefined ? cfg.capiEndpoint : currentMetaConfig.capiEndpoint || '').trim(),
+    pixelId: ((cfg.pixelId && cfg.pixelId.trim()) || currentMetaConfig.pixelId || '1370264445137342').trim(),
+    capiEndpoint: ((cfg.capiEndpoint && cfg.capiEndpoint.trim()) || currentMetaConfig.capiEndpoint || 'https://xhxepdlaqifqtfoaqrae.supabase.co/functions/v1/meta-capi').trim(),
     testEventCode: (cfg.testEventCode !== undefined ? cfg.testEventCode : currentMetaConfig.testEventCode || '').trim()
   };
 
@@ -152,9 +152,17 @@ const ensurePixelLoaded = (pixelId) => {
   }
 
   if (initializedPixelId !== pixelId) {
+    const pvKey = `${pixelId}:${window.location.href}`;
+    if (window.__TLS_HEAD_PIXEL_ID__ === pixelId) {
+      initializedPixelId = pixelId;
+      if (lastPageViewKey !== pvKey) {
+        lastPageViewKey = pvKey;
+        sendCapiRelay('PageView', window.__TLS_HEAD_PV_EVENT_ID__ || `pv_${Date.now()}`, {}, {});
+      }
+      return true;
+    }
     window.fbq('init', pixelId);
     initializedPixelId = pixelId;
-    const pvKey = `${pixelId}:${window.location.href}`;
     if (lastPageViewKey !== pvKey) {
       lastPageViewKey = pvKey;
       trackMetaEvent('PageView', {}, {}, `pv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);

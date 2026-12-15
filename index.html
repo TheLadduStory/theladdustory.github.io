@@ -51,7 +51,30 @@
         .mobile-floating-cart-bar { display: flex !important; }
       }
     </style>
-    <script type="module" crossorigin src="./assets/index-CmZ5dr2h.js"></script>
+
+    <!-- Meta Pixel Code (Customer Storefront Only — skipped on ?staff / ?oms routes) -->
+    <script>
+      (function() {
+        var ctx = (window.location.search || '') + (window.location.hash || '');
+        if (/(^|[?&#/])(staff|oms|admin)(=|&|$|\/|\?)/i.test(ctx)) return;
+        var pid = '1370264445137342';
+        !function(f,b,e,v,n,t,s)
+        {if(f.fbq)return;n=f.fbq=function(){n.callMethod?
+        n.callMethod.apply(n,arguments):n.queue.push(arguments)};
+        if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';
+        n.queue=[];t=b.createElement(e);t.async=!0;
+        t.src=v;s=b.getElementsByTagName(e)[0];
+        s.parentNode.insertBefore(t,s)}(window, document,'script',
+        'https://connect.facebook.net/en_US/fbevents.js');
+        var pvId = 'pv_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+        window.__TLS_HEAD_PIXEL_ID__ = pid;
+        window.__TLS_HEAD_PV_EVENT_ID__ = pvId;
+        fbq('init', pid);
+        fbq('track', 'PageView', {}, { eventID: pvId });
+      })();
+    </script>
+    <!-- End Meta Pixel Code -->
+    <script type="module" crossorigin src="./assets/index-CeIv4Oaq.js"></script>
     <link rel="stylesheet" crossorigin href="./assets/index-CU8gg9tP.css">
   </head>
   <body style="margin: 0; padding: 0; background-color: #FAF6F0;">
