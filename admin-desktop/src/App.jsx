@@ -580,12 +580,10 @@ export const computeUpcomingPickupSlots = (slotsConfig = DEFAULT_PICKUP_SLOTS, n
 
 export const validateCustomPickupSlot = (customDate, customTime, pickupSettings = DEFAULT_PICKUP_SETTINGS, now = new Date()) => {
   const cutoffHours = Math.max(0, Number(pickupSettings?.cutoffHours ?? 24));
-  const minAllowedTs = now.getTime() + cutoffHours * 3600000;
-  const earliestDate = new Date(minAllowedTs);
-  const earliestLabel = `${WEEKDAY_NAMES[earliestDate.getDay()].slice(0, 3)}, ${earliestDate.getDate()} ${SHORT_MONTHS[earliestDate.getMonth()]} • ${formatTime12h(`${String(earliestDate.getHours()).padStart(2, '0')}:${String(earliestDate.getMinutes()).padStart(2, '0')}`)}`;
+  const urgentThresholdTs = now.getTime() + cutoffHours * 3600000;
 
   if (!customDate || !customTime) {
-    return { valid: false, error: `Please select both a date and pickup time (at least ${cutoffHours} hours ahead).` };
+    return { valid: false, error: 'Please select both a date and pickup time for your requested slot.' };
   }
 
   const blocked = (Array.isArray(pickupSettings?.blockedDates) ? pickupSettings.blockedDates : []).find(b => (typeof b === 'string' ? b : b?.date) === customDate);
@@ -601,18 +599,21 @@ export const validateCustomPickupSlot = (customDate, customTime, pickupSettings 
   }
 
   const chosen = new Date(y, mo - 1, da, h, m, 0, 0);
-  if (chosen.getTime() < minAllowedTs) {
+  if (chosen.getTime() < now.getTime()) {
     return {
       valid: false,
-      error: `Minimum ${cutoffHours} hours advance prep required. Choose a slot on or after ${earliestLabel}.`
+      error: 'Selected time is in the past. Please choose an upcoming time today or a future date.'
     };
   }
 
+  const isUrgent = chosen.getTime() < urgentThresholdTs;
   const dayShort = WEEKDAY_NAMES[chosen.getDay()].slice(0, 3);
   const fullDateLabel = `${dayShort}, ${chosen.getDate()} ${SHORT_MONTHS[chosen.getMonth()]} ${chosen.getFullYear()}`;
   const formattedTime = formatTime12h(customTime);
-  const fullSlotValue = `Custom Request: ${fullDateLabel} (${formattedTime})`;
-  return { valid: true, fullSlotValue, formattedTime, fullDateLabel };
+  const fullSlotValue = isUrgent
+    ? `⚡ Urgent Order (<${cutoffHours}h • Call to Confirm): ${fullDateLabel} (${formattedTime})`
+    : `Requested Slot: ${fullDateLabel} (${formattedTime})`;
+  return { valid: true, isUrgent, fullSlotValue, formattedTime, fullDateLabel };
 };
 
 
@@ -728,11 +729,9 @@ export default function App() {
   });
   const [selectedPickupSlot, setSelectedPickupSlot] = useState('');
   const [slotSelectionMode, setSlotSelectionMode] = useState('SCHEDULED'); // 'SCHEDULED' | 'CUSTOM'
-  const [customSlotDate, setCustomSlotDate] = useState(() => {
-    const d = new Date(Date.now() + 26 * 3600000);
-    return toLocalYmd(d);
-  });
+  const [customSlotDate, setCustomSlotDate] = useState(() => toLocalYmd(new Date(Date.now() + 26 * 3600000)));
   const [customSlotTime, setCustomSlotTime] = useState('17:00');
+  const [customSlotComment, setCustomSlotComment] = useState('');
   const [pickupSettings, setPickupSettings] = useState(() => {
     try {
       const saved = localStorage.getItem('tls_pickup_settings_db');
@@ -2465,7 +2464,7 @@ export default function App() {
     if (fulfillmentType === 'PICKUP') {
       if (slotSelectionMode === 'CUSTOM') {
         if (!customSlotCheck.valid) {
-          alert(customSlotCheck.error || 'Please pick a valid custom pickup date and time at least 24 hours ahead.');
+          alert(customSlotCheck.error || 'Please select a valid pickup date and time.');
           return;
         }
         setSelectedPickupSlot(customSlotCheck.fullSlotValue);
@@ -2510,7 +2509,10 @@ export default function App() {
     const resolvedChannel = trafficSource
       ? `${trafficSource}_${isPorter ? 'PORTER' : (fulfillmentType === 'PICKUP' ? 'PICKUP' : 'STORE')}`
       : (isPorter ? 'DOORSTEP_PORTER' : (fulfillmentType === 'PICKUP' ? 'STORE_PICKUP' : 'ONLINE_STORE'));
-    const resolvedNotes = (isPorter ? `[PORTER DELIVERY (PAID)] Address: ${custAddress.trim()}` : (fulfillmentType === 'PICKUP' ? `[STORE PICKUP] Note: ${note}` : '')) + attrTag;
+    const urgentCommentTag = (fulfillmentType === 'PICKUP' && slotSelectionMode === 'CUSTOM' && customSlotComment.trim())
+      ? ` [Slot Details: ${customSlotComment.trim()}]`
+      : '';
+    const resolvedNotes = (isPorter ? `[PORTER DELIVERY (PAID)] Address: ${custAddress.trim()}` : (fulfillmentType === 'PICKUP' ? `[STORE PICKUP] Note: ${note}${urgentCommentTag}` : '')) + attrTag;
     const sourceChannel = resolveOrderSourceChannel(resolvedChannel, resolvedNotes);
 
     const newOrder = {
@@ -2591,6 +2593,8 @@ export default function App() {
 
     setOrderSuccess(newOrder);
     setCart([]);
+    setCustomSlotComment('');
+    setSlotSelectionMode('SCHEDULED');
     setIsSubmitting(false);
     setIsMobileCartOpen(false);
   };
@@ -3512,7 +3516,7 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* Custom Date & Time Option (> 24h Advance Request) */}
+                  {/* Urgent Order / Custom Requested Slot (Any future date & time + Comments & Call to Confirm) */}
                   <button
                     type="button"
                     onClick={() => {
@@ -3526,11 +3530,11 @@ export default function App() {
                     }}
                     style={{
                       width: '100%',
-                      padding: '7px 10px',
+                      padding: '8px 10px',
                       borderRadius: '8px',
-                      border: slotSelectionMode === 'CUSTOM' ? '2px solid #B45309' : '1px dashed #60A5FA',
+                      border: slotSelectionMode === 'CUSTOM' ? '2px solid #D97706' : '1px dashed #F59E0B',
                       background: slotSelectionMode === 'CUSTOM' ? '#FFFBEB' : '#FFFFFF',
-                      color: slotSelectionMode === 'CUSTOM' ? '#92400E' : '#1D4ED8',
+                      color: '#92400E',
                       fontWeight: '800',
                       fontSize: '0.75rem',
                       cursor: 'pointer',
@@ -3539,21 +3543,47 @@ export default function App() {
                       alignItems: 'center'
                     }}
                   >
-                    <span>📅 Custom Slot (On Request • &gt; {pickupSettings.cutoffHours || 24} hrs)</span>
-                    <span>{slotSelectionMode === 'CUSTOM' ? '▲ Close' : '▼ Select'}</span>
+                    <span>⚡ Urgent Order / Requested Slot (Make a Call to Confirm)</span>
+                    <span>{slotSelectionMode === 'CUSTOM' ? '▲ Close' : '▼ Choose'}</span>
                   </button>
 
                   {slotSelectionMode === 'CUSTOM' && (
-                    <div style={{ marginTop: '8px', background: '#FFFFFF', border: '1.5px solid #FDE68A', borderRadius: '8px', padding: '10px' }}>
+                    <div style={{ marginTop: '8px', background: '#FFFFFF', border: '1.5px solid #F59E0B', borderRadius: '10px', padding: '10px' }}>
+                      {/* Call to Confirm Banner for Urgent Orders */}
+                      <div style={{ background: '#FEF2F2', border: '1px solid #FCA5A5', borderRadius: '8px', padding: '8px 10px', marginBottom: '10px' }}>
+                        <div style={{ fontSize: '0.73rem', fontWeight: '800', color: '#991B1B', marginBottom: '4px' }}>
+                          📞 For Urgent Order (&lt; {pickupSettings.cutoffHours || 24} hrs): Make a Call to Confirm
+                        </div>
+                        <div style={{ fontSize: '0.69rem', color: '#7F1D1D', lineHeight: 1.4, marginBottom: '6px' }}>
+                          Select your preferred pickup date &amp; time below and add details/comments. Please call kitchen before pickup to confirm readiness.
+                        </div>
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          <a
+                            href="tel:9343207515"
+                            style={{ background: '#991B1B', color: '#FFFFFF', textDecoration: 'none', padding: '4px 10px', borderRadius: '6px', fontSize: '0.7rem', fontWeight: '800' }}
+                          >
+                            📞 Call +91 9343207515
+                          </a>
+                          <a
+                            href={`https://wa.me/919343207515?text=${encodeURIComponent(`Namaste! Checking Urgent / Requested pickup slot availability for ${customSlotDate} at ${formatTime12h(customSlotTime)}. ${customSlotComment ? `Details: ${customSlotComment}` : ''}`)}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            style={{ background: '#059669', color: '#FFFFFF', textDecoration: 'none', padding: '4px 10px', borderRadius: '6px', fontSize: '0.7rem', fontWeight: '800' }}
+                          >
+                            💬 WhatsApp to Confirm
+                          </a>
+                        </div>
+                      </div>
+
                       <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '8px', marginBottom: '8px' }}>
                         <div>
                           <label style={{ display: 'block', fontSize: '0.67rem', fontWeight: '800', color: '#4A121E', marginBottom: '3px' }}>
-                            PICKUP DATE *
+                            REQUESTED DATE *
                           </label>
                           <input
                             type="date"
                             value={customSlotDate}
-                            min={toLocalYmd(new Date(Date.now() + (pickupSettings.cutoffHours || 24) * 3600000))}
+                            min={toLocalYmd(new Date())}
                             max={toLocalYmd(new Date(Date.now() + 45 * 86400000))}
                             onChange={e => setCustomSlotDate(e.target.value)}
                             style={{ width: '100%', boxSizing: 'border-box', padding: '6px 8px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.78rem', fontWeight: '700' }}
@@ -3561,7 +3591,7 @@ export default function App() {
                         </div>
                         <div>
                           <label style={{ display: 'block', fontSize: '0.67rem', fontWeight: '800', color: '#4A121E', marginBottom: '3px' }}>
-                            PREFERRED TIME *
+                            REQUESTED TIME *
                           </label>
                           <input
                             type="time"
@@ -3599,9 +3629,30 @@ export default function App() {
                         ))}
                       </div>
 
+                      <div style={{ marginBottom: '8px' }}>
+                        <label style={{ display: 'block', fontSize: '0.67rem', fontWeight: '800', color: '#4A121E', marginBottom: '3px' }}>
+                          COMMENTS &amp; URGENT REQUEST DETAILS
+                        </label>
+                        <textarea
+                          rows={2}
+                          placeholder="Enter occasion, urgent pickup notes, or special packaging details..."
+                          value={customSlotComment}
+                          onChange={e => setCustomSlotComment(e.target.value)}
+                          style={{ width: '100%', boxSizing: 'border-box', padding: '6px 8px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.76rem' }}
+                        />
+                      </div>
+
                       {customSlotCheck.valid ? (
-                        <div style={{ fontSize: '0.72rem', fontWeight: '800', color: '#065F46', background: '#ECFDF5', border: '1px solid #A7F3D0', padding: '6px 8px', borderRadius: '6px' }}>
-                          ✓ Selected: {customSlotCheck.fullSlotValue}
+                        <div style={{
+                          fontSize: '0.72rem',
+                          fontWeight: '800',
+                          color: customSlotCheck.isUrgent ? '#92400E' : '#065F46',
+                          background: customSlotCheck.isUrgent ? '#FEF3C7' : '#ECFDF5',
+                          border: customSlotCheck.isUrgent ? '1px solid #F59E0B' : '1px solid #A7F3D0',
+                          padding: '6px 8px',
+                          borderRadius: '6px'
+                        }}>
+                          {customSlotCheck.isUrgent ? '⚡ ' : '✓ '}Selected: {customSlotCheck.fullSlotValue}
                         </div>
                       ) : (
                         <div style={{ fontSize: '0.72rem', fontWeight: '700', color: '#991B1B', background: '#FEF2F2', border: '1px solid #FECACA', padding: '6px 8px', borderRadius: '6px' }}>
@@ -3987,18 +4038,60 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div style={{ position: 'relative', borderRadius: '16px', overflow: 'hidden', border: '2px solid rgba(253, 230, 138, 0.55)', boxShadow: '0 10px 24px rgba(0,0,0,0.3)', maxHeight: '220px' }}>
-                    <img
-                      src="images/hero_thali.jpg"
-                      alt="The Laddu Story Artisanal Thali"
-                      style={{ width: '100%', height: '220px', objectFit: 'cover', display: 'block' }}
-                      onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
-                    />
-                    <div style={{ position: 'absolute', bottom: '8px', left: '8px', right: '8px', background: 'rgba(59, 13, 24, 0.86)', color: '#FDE68A', padding: '6px 10px', borderRadius: '8px', fontSize: '0.72rem', fontWeight: '800', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span>Fresh Mon / Wed / Sat Batches</span>
-                      <span>24h Advance Prep</span>
-                    </div>
-                  </div>
+                  {/* Original Real Product Multi-Photo Mosaic Showcase */}
+                  {(() => {
+                    const preferredOrder = ['RAGI-WALNUT', 'SATTU-ALMOND', 'DATES-DRY-FRUITS', 'TILL-BLACK-SESAME', 'POST-DELIVERY-PANJEERI', 'SAVORY-MAKHANA'];
+                    const pickedHeroItems = [];
+                    preferredOrder.forEach(skuKey => {
+                      const found = activeStoreProducts.find(p => p.sku === skuKey);
+                      if (found && pickedHeroItems.length < 4) pickedHeroItems.push(found);
+                    });
+                    activeStoreProducts.forEach(p => {
+                      if (pickedHeroItems.length < 4 && !pickedHeroItems.some(x => x.sku === p.sku)) {
+                        pickedHeroItems.push(p);
+                      }
+                    });
+                    const collageItems = pickedHeroItems.length > 0 ? pickedHeroItems : INITIAL_PRODUCTS.slice(0, 4);
+
+                    return (
+                      <div style={{ background: 'rgba(255, 251, 235, 0.1)', borderRadius: '18px', padding: '10px', border: '1.5px solid rgba(253, 230, 138, 0.5)', boxShadow: '0 12px 28px rgba(0,0,0,0.28)' }}>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                          {collageItems.map((hp) => {
+                            const imgSrc = getProductImages(hp)[0] || hp.image || 'images/products/RAGI-WALNUT.jpg';
+                            const shortName = (hp.name || '').replace(/Laddu|Savory Munchies|\(|\)/gi, '').trim();
+                            return (
+                              <div
+                                key={hp.sku}
+                                onClick={() => {
+                                  setStoreCategoryFilter('ALL');
+                                  setHighlightedSku(hp.sku);
+                                  setTimeout(() => {
+                                    document.getElementById(`product-${hp.sku}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                  }, 80);
+                                }}
+                                title={`Jump to ${hp.name}`}
+                                style={{ position: 'relative', height: '104px', borderRadius: '12px', overflow: 'hidden', border: '1px solid rgba(253, 230, 138, 0.45)', cursor: 'pointer', background: '#FFF8F0' }}
+                              >
+                                <img
+                                  src={imgSrc}
+                                  alt={hp.name}
+                                  style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', transition: 'transform 0.25s ease' }}
+                                  onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
+                                />
+                                <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, background: 'linear-gradient(transparent, rgba(53, 11, 21, 0.88))', color: '#FFFBEB', padding: '12px 7px 5px', fontSize: '0.67rem', fontWeight: '800', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                  {shortName}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <div style={{ marginTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', padding: '0 2px', color: '#FDE68A', fontSize: '0.71rem', fontWeight: '800' }}>
+                          <span>📸 Real Kitchen Batch Photos</span>
+                          <span>Mon • Wed • Sat | Urgent Call</span>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
