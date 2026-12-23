@@ -45,10 +45,16 @@
       .store-main-layout { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 28px; align-items: start; }
       .desktop-cart-sidebar { display: block; }
       .mobile-floating-cart-bar { display: none; }
+      .tls-hero-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 24px; align-items: center; }
+      .tls-trust-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 22px; }
+      .tls-product-card { transition: transform 0.2s ease, box-shadow 0.2s ease; }
+      .tls-product-card:hover { transform: translateY(-3px); box-shadow: 0 12px 28px rgba(74, 18, 30, 0.1) !important; }
       @media screen and (max-width: 992px) {
         .store-main-layout { display: block !important; width: 100% !important; }
         .desktop-cart-sidebar { display: none !important; visibility: hidden !important; height: 0 !important; width: 0 !important; margin: 0 !important; padding: 0 !important; border: none !important; overflow: hidden !important; }
         .mobile-floating-cart-bar { display: flex !important; }
+        .tls-hero-grid { grid-template-columns: 1fr !important; gap: 18px !important; }
+        .tls-trust-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
       }
     </style>
 

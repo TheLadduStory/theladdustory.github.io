@@ -519,6 +519,14 @@ export const saveStoreConfigToSupabase = async (partialConfig = {}) => {
         ...(existing.metaSuite || {}),
         ...(partialConfig.metaSuite || {})
       },
+      pickupSettings: {
+        ...(existing.pickupSettings || {}),
+        ...(partialConfig.pickupSettings || {})
+      },
+      reviewSettings: {
+        ...(existing.reviewSettings || {}),
+        ...(partialConfig.reviewSettings || {})
+      },
       updatedAt: new Date().toISOString()
     };
 

@@ -485,76 +485,134 @@ export const formatTime12h = (hhmm = '17:00') => {
   return m === 0 ? `${h12}:00 ${suffix}` : `${h12}:${String(m).padStart(2, '0')} ${suffix}`;
 };
 
-export const computeUpcomingPickupSlots = (slotsConfig = DEFAULT_PICKUP_SLOTS, now = new Date()) => {
+export const toLocalYmd = (d) => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
+export const DEFAULT_PICKUP_SETTINGS = {
+  cutoffHours: 24,
+  maxSlots: 6,
+  blockedDates: []
+};
+
+export const computeUpcomingPickupSlots = (slotsConfig = DEFAULT_PICKUP_SLOTS, now = new Date(), options = {}) => {
   const activeRules = (Array.isArray(slotsConfig) ? slotsConfig : DEFAULT_PICKUP_SLOTS).filter(s => s && s.active !== false);
-  const results = [];
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const nowMinutes = now.getHours() * 60 + now.getMinutes();
-
-  activeRules.forEach(slot => {
-    const [endH, endM] = String(slot.endTime || '21:00').split(':').map(Number);
-    const endMinutes = (endH || 21) * 60 + (endM || 0);
-    // Smart cutoff: stop offering same-day slot 15 mins before closing window
-    const cutoffMinutes = endMinutes - 15;
-
-    let targetDate = null;
-    let rolledOverFromToday = false;
-
-    if (slot.type === 'SPECIFIC_DATE' && slot.specificDate) {
-      const [y, mo, da] = slot.specificDate.split('-').map(Number);
-      if (y && mo && da) {
-        const spec = new Date(y, mo - 1, da);
-        if (spec > todayStart) {
-          targetDate = spec;
-        } else if (spec.getTime() === todayStart.getTime() && nowMinutes < cutoffMinutes) {
-          targetDate = spec;
-        }
-      }
-    } else {
-      const targetDow = Number(slot.dayOfWeek ?? 1);
-      let deltaDays = (targetDow - todayStart.getDay() + 7) % 7;
-      if (deltaDays === 0 && nowMinutes >= cutoffMinutes) {
-        deltaDays = 7;
-        rolledOverFromToday = true;
-      }
-      targetDate = new Date(todayStart);
-      targetDate.setDate(todayStart.getDate() + deltaDays);
-    }
-
-    if (!targetDate) return;
-
-    const diffDays = Math.round((targetDate.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24));
-    const dayShort = WEEKDAY_NAMES[targetDate.getDay()].slice(0, 3);
-    const dayFull = WEEKDAY_NAMES[targetDate.getDay()];
-    const dateLabel = `${dayShort}, ${targetDate.getDate()} ${SHORT_MONTHS[targetDate.getMonth()]}`;
-    const fullDateLabel = `${dayShort}, ${targetDate.getDate()} ${SHORT_MONTHS[targetDate.getMonth()]} ${targetDate.getFullYear()}`;
-    const prefix = diffDays === 0 ? 'Today • ' : (diffDays === 1 ? 'Tomorrow • ' : '');
-    const timeWindow = `${formatTime12h(slot.startTime)} – ${formatTime12h(slot.endTime)}`;
-    const fullSlotValue = `${fullDateLabel} (${timeWindow})`;
-
-    const [startH, startM] = String(slot.startTime || '17:00').split(':').map(Number);
-    const sortTs = targetDate.getTime() + ((startH || 0) * 60 + (startM || 0)) * 60000;
-
-    results.push({
-      slotId: slot.id,
-      type: slot.type || 'WEEKLY',
-      dayFull,
-      dateLabel,
-      fullDateLabel,
-      prefix,
-      isToday: diffDays === 0,
-      isTomorrow: diffDays === 1,
-      timeWindow,
-      label: slot.label || `${dayFull} Pickup`,
-      displayLabel: `${prefix}${dateLabel} • ${timeWindow}`,
-      fullSlotValue,
-      rolledOverFromToday,
-      sortTs
-    });
+  const cutoffHours = Math.max(0, Number(options?.cutoffHours ?? DEFAULT_PICKUP_SETTINGS.cutoffHours));
+  const maxSlots = Math.max(1, Math.min(12, Number(options?.maxSlots ?? DEFAULT_PICKUP_SETTINGS.maxSlots)));
+  const blockedDatesArr = Array.isArray(options?.blockedDates) ? options.blockedDates : [];
+  const blockedMap = {};
+  blockedDatesArr.forEach(item => {
+    const dt = typeof item === 'string' ? item : item?.date;
+    if (dt) blockedMap[dt] = (typeof item === 'object' && item?.reason) ? item.reason : 'Kitchen Holiday';
   });
 
-  results.sort((a, b) => a.sortTs - b.sortTs);
+  const minAllowedStartTs = now.getTime() + cutoffHours * 3600000;
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const results = [];
+  const seenKeys = new Set();
+
+  // Scan chronologically across upcoming days until maxSlots (default 6) are collected
+  for (let dayOffset = 0; dayOffset <= 60 && results.length < maxSlots; dayOffset++) {
+    const targetDate = new Date(todayStart);
+    targetDate.setDate(todayStart.getDate() + dayOffset);
+    const ymd = toLocalYmd(targetDate);
+
+    if (blockedMap[ymd]) continue;
+
+    const matchingRules = activeRules.filter(slot => {
+      if (slot.type === 'SPECIFIC_DATE') {
+        return slot.specificDate === ymd;
+      }
+      return Number(slot.dayOfWeek ?? 1) === targetDate.getDay();
+    });
+
+    if (matchingRules.length === 0) continue;
+
+    const daySlots = matchingRules
+      .map(slot => {
+        const [startH, startM] = String(slot.startTime || '17:00').split(':').map(Number);
+        const startMins = (Number.isNaN(startH) ? 17 : startH) * 60 + (Number.isNaN(startM) ? 0 : startM);
+        const slotStartTs = targetDate.getTime() + startMins * 60000;
+        return { slot, slotStartTs };
+      })
+      .filter(({ slotStartTs }) => slotStartTs >= minAllowedStartTs)
+      .sort((a, b) => a.slotStartTs - b.slotStartTs);
+
+    for (const { slot, slotStartTs } of daySlots) {
+      if (results.length >= maxSlots) break;
+      const dayShort = WEEKDAY_NAMES[targetDate.getDay()].slice(0, 3);
+      const dayFull = WEEKDAY_NAMES[targetDate.getDay()];
+      const dateLabel = `${dayShort}, ${targetDate.getDate()} ${SHORT_MONTHS[targetDate.getMonth()]}`;
+      const fullDateLabel = `${dayShort}, ${targetDate.getDate()} ${SHORT_MONTHS[targetDate.getMonth()]} ${targetDate.getFullYear()}`;
+      const prefix = dayOffset === 0 ? 'Today • ' : (dayOffset === 1 ? 'Tomorrow • ' : '');
+      const timeWindow = `${formatTime12h(slot.startTime)} – ${formatTime12h(slot.endTime)}`;
+      const fullSlotValue = `${fullDateLabel} (${timeWindow})`;
+      const dedupeKey = `${ymd}:${slot.startTime}:${slot.endTime}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      results.push({
+        slotId: `${slot.id}_${ymd}`,
+        ruleId: slot.id,
+        ymd,
+        type: slot.type || 'WEEKLY',
+        dayFull,
+        dateLabel,
+        fullDateLabel,
+        prefix,
+        isToday: dayOffset === 0,
+        isTomorrow: dayOffset === 1,
+        timeWindow,
+        compactTime: `${formatTime12h(slot.startTime).replace(':00 ', '')}–${formatTime12h(slot.endTime).replace(':00 ', '')}`,
+        label: slot.label || `${dayFull} Pickup`,
+        displayLabel: `${prefix}${dateLabel} • ${timeWindow}`,
+        fullSlotValue,
+        sortTs: slotStartTs
+      });
+    }
+  }
+
   return results;
+};
+
+export const validateCustomPickupSlot = (customDate, customTime, pickupSettings = DEFAULT_PICKUP_SETTINGS, now = new Date()) => {
+  const cutoffHours = Math.max(0, Number(pickupSettings?.cutoffHours ?? 24));
+  const minAllowedTs = now.getTime() + cutoffHours * 3600000;
+  const earliestDate = new Date(minAllowedTs);
+  const earliestLabel = `${WEEKDAY_NAMES[earliestDate.getDay()].slice(0, 3)}, ${earliestDate.getDate()} ${SHORT_MONTHS[earliestDate.getMonth()]} • ${formatTime12h(`${String(earliestDate.getHours()).padStart(2, '0')}:${String(earliestDate.getMinutes()).padStart(2, '0')}`)}`;
+
+  if (!customDate || !customTime) {
+    return { valid: false, error: `Please select both a date and pickup time (at least ${cutoffHours} hours ahead).` };
+  }
+
+  const blocked = (Array.isArray(pickupSettings?.blockedDates) ? pickupSettings.blockedDates : []).find(b => (typeof b === 'string' ? b : b?.date) === customDate);
+  if (blocked) {
+    const reason = typeof blocked === 'object' && blocked.reason ? blocked.reason : 'Kitchen Holiday';
+    return { valid: false, error: `${customDate} is marked unavailable (${reason}). Please pick another date.` };
+  }
+
+  const [y, mo, da] = customDate.split('-').map(Number);
+  const [h, m] = customTime.split(':').map(Number);
+  if (!y || !mo || !da || Number.isNaN(h) || Number.isNaN(m)) {
+    return { valid: false, error: 'Please enter a valid date and time.' };
+  }
+
+  const chosen = new Date(y, mo - 1, da, h, m, 0, 0);
+  if (chosen.getTime() < minAllowedTs) {
+    return {
+      valid: false,
+      error: `Minimum ${cutoffHours} hours advance prep required. Choose a slot on or after ${earliestLabel}.`
+    };
+  }
+
+  const dayShort = WEEKDAY_NAMES[chosen.getDay()].slice(0, 3);
+  const fullDateLabel = `${dayShort}, ${chosen.getDate()} ${SHORT_MONTHS[chosen.getMonth()]} ${chosen.getFullYear()}`;
+  const formattedTime = formatTime12h(customTime);
+  const fullSlotValue = `Custom Request: ${fullDateLabel} (${formattedTime})`;
+  return { valid: true, fullSlotValue, formattedTime, fullDateLabel };
 };
 
 
@@ -669,6 +727,38 @@ export default function App() {
     return DEFAULT_PICKUP_SLOTS;
   });
   const [selectedPickupSlot, setSelectedPickupSlot] = useState('');
+  const [slotSelectionMode, setSlotSelectionMode] = useState('SCHEDULED'); // 'SCHEDULED' | 'CUSTOM'
+  const [customSlotDate, setCustomSlotDate] = useState(() => {
+    const d = new Date(Date.now() + 26 * 3600000);
+    return toLocalYmd(d);
+  });
+  const [customSlotTime, setCustomSlotTime] = useState('17:00');
+  const [pickupSettings, setPickupSettings] = useState(() => {
+    try {
+      const saved = localStorage.getItem('tls_pickup_settings_db');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') return { ...DEFAULT_PICKUP_SETTINGS, ...parsed };
+      }
+    } catch (e) {}
+    return DEFAULT_PICKUP_SETTINGS;
+  });
+  const [holidayDateInput, setHolidayDateInput] = useState('');
+  const [holidayReasonInput, setHolidayReasonInput] = useState('');
+  const [reviewSettings, setReviewSettings] = useState(() => {
+    try {
+      const saved = localStorage.getItem('tls_review_settings_db');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') {
+          return { hiddenIds: parsed.hiddenIds || [], featuredIds: parsed.featuredIds || [] };
+        }
+      }
+    } catch (e) {}
+    return { hiddenIds: [], featuredIds: [] };
+  });
+  const [storeCategoryFilter, setStoreCategoryFilter] = useState('ALL');
+  const [showAllPublicReviews, setShowAllPublicReviews] = useState(false);
   const [editingSlot, setEditingSlot] = useState(null);
   const [newSlotForm, setNewSlotForm] = useState({
     type: 'WEEKLY',
@@ -1199,6 +1289,16 @@ export default function App() {
         if (cfg && Array.isArray(cfg.pickupSlots) && cfg.pickupSlots.length > 0) {
           setPickupSlots(cfg.pickupSlots);
           try { localStorage.setItem('tls_pickup_slots_db', JSON.stringify(cfg.pickupSlots)); } catch(e) {}
+        }
+        if (cfg && cfg.pickupSettings && typeof cfg.pickupSettings === 'object') {
+          const mergedPS = { ...DEFAULT_PICKUP_SETTINGS, ...cfg.pickupSettings };
+          setPickupSettings(mergedPS);
+          try { localStorage.setItem('tls_pickup_settings_db', JSON.stringify(mergedPS)); } catch(e) {}
+        }
+        if (cfg && cfg.reviewSettings && typeof cfg.reviewSettings === 'object') {
+          const mergedRS = { hiddenIds: cfg.reviewSettings.hiddenIds || [], featuredIds: cfg.reviewSettings.featuredIds || [] };
+          setReviewSettings(mergedRS);
+          try { localStorage.setItem('tls_review_settings_db', JSON.stringify(mergedRS)); } catch(e) {}
         }
         if (cfg && cfg.metaSuite && typeof cfg.metaSuite === 'object') {
           setMetaSuiteConfig(prev => ({ ...prev, ...cfg.metaSuite }));
@@ -1749,7 +1849,7 @@ export default function App() {
     }
   };
 
-  // Persist Pickup Slots to localStorage, Supabase Store Config & Realtime SSE
+  // Persist Pickup Slots & Holiday/Cutoff Settings to localStorage, Supabase Store Config & Realtime SSE
   const savePickupSlots = async (nextSlots) => {
     setPickupSlots(nextSlots);
     try { localStorage.setItem('tls_pickup_slots_db', JSON.stringify(nextSlots)); } catch (e) {}
@@ -1763,11 +1863,37 @@ export default function App() {
     setLastSyncTime(new Date().toLocaleTimeString());
   };
 
-  // Computed Customer-Facing Active Products & Intelligent Upcoming Pickup Slots
+  const savePickupSettings = async (nextSettings) => {
+    const merged = { ...DEFAULT_PICKUP_SETTINGS, ...nextSettings };
+    setPickupSettings(merged);
+    try { localStorage.setItem('tls_pickup_settings_db', JSON.stringify(merged)); } catch (e) {}
+    await saveStoreConfigToSupabase({ pickupSettings: merged });
+    setIsCloudSynced(true);
+    setLastSyncTime(new Date().toLocaleTimeString());
+  };
+
+  const saveReviewSettings = async (nextRevSettings) => {
+    const merged = {
+      hiddenIds: Array.isArray(nextRevSettings?.hiddenIds) ? nextRevSettings.hiddenIds : [],
+      featuredIds: Array.isArray(nextRevSettings?.featuredIds) ? nextRevSettings.featuredIds : []
+    };
+    setReviewSettings(merged);
+    try { localStorage.setItem('tls_review_settings_db', JSON.stringify(merged)); } catch (e) {}
+    await saveStoreConfigToSupabase({ reviewSettings: merged });
+  };
+
+  // Computed Customer-Facing Active Products, Positive Reviews & Intelligent Upcoming Pickup Slots (24h cutoff, max 6 slots)
   const activeStoreProducts = products.filter(p => p.isActive !== false);
-  const upcomingPickupSlots = computeUpcomingPickupSlots(pickupSlots);
+  const upcomingPickupSlots = computeUpcomingPickupSlots(pickupSlots, new Date(), pickupSettings);
+  const customSlotCheck = validateCustomPickupSlot(customSlotDate, customSlotTime, pickupSettings, new Date());
 
   useEffect(() => {
+    if (slotSelectionMode === 'CUSTOM') {
+      if (customSlotCheck.valid) {
+        setSelectedPickupSlot(customSlotCheck.fullSlotValue);
+      }
+      return;
+    }
     if (upcomingPickupSlots.length > 0) {
       const stillValid = upcomingPickupSlots.some(s => s.fullSlotValue === selectedPickupSlot);
       if (!selectedPickupSlot || !stillValid) {
@@ -1776,7 +1902,7 @@ export default function App() {
     } else {
       setSelectedPickupSlot('');
     }
-  }, [pickupSlots]);
+  }, [pickupSlots, pickupSettings, slotSelectionMode, customSlotDate, customSlotTime]);
 
   // Staff / Admin MOQ Management
   const updateProductMoq = (sku, newMoq) => {
@@ -2336,8 +2462,16 @@ export default function App() {
       alert('Please provide your complete Delivery Address for Doorstep Delivery.');
       return;
     }
-    if (fulfillmentType === 'PICKUP' && upcomingPickupSlots.length > 0 && !selectedPickupSlot) {
-      setSelectedPickupSlot(upcomingPickupSlots[0].fullSlotValue);
+    if (fulfillmentType === 'PICKUP') {
+      if (slotSelectionMode === 'CUSTOM') {
+        if (!customSlotCheck.valid) {
+          alert(customSlotCheck.error || 'Please pick a valid custom pickup date and time at least 24 hours ahead.');
+          return;
+        }
+        setSelectedPickupSlot(customSlotCheck.fullSlotValue);
+      } else if (upcomingPickupSlots.length > 0 && !selectedPickupSlot) {
+        setSelectedPickupSlot(upcomingPickupSlots[0].fullSlotValue);
+      }
     }
 
     // Open Confirmation Modal to ask if customer wants to add more items
@@ -2603,6 +2737,16 @@ export default function App() {
       if (cfg && Array.isArray(cfg.pickupSlots) && cfg.pickupSlots.length > 0) {
         setPickupSlots(cfg.pickupSlots);
         try { localStorage.setItem('tls_pickup_slots_db', JSON.stringify(cfg.pickupSlots)); } catch (e) {}
+      }
+      if (cfg && cfg.pickupSettings && typeof cfg.pickupSettings === 'object') {
+        const mergedPS = { ...DEFAULT_PICKUP_SETTINGS, ...cfg.pickupSettings };
+        setPickupSettings(mergedPS);
+        try { localStorage.setItem('tls_pickup_settings_db', JSON.stringify(mergedPS)); } catch (e) {}
+      }
+      if (cfg && cfg.reviewSettings && typeof cfg.reviewSettings === 'object') {
+        const mergedRS = { hiddenIds: cfg.reviewSettings.hiddenIds || [], featuredIds: cfg.reviewSettings.featuredIds || [] };
+        setReviewSettings(mergedRS);
+        try { localStorage.setItem('tls_review_settings_db', JSON.stringify(mergedRS)); } catch (e) {}
       }
       if (cfg && cfg.metaSuite && typeof cfg.metaSuite === 'object') {
         setMetaSuiteConfig(prev => ({ ...prev, ...cfg.metaSuite }));
@@ -3309,56 +3453,161 @@ export default function App() {
                   📞 <b>Pickup Contact:</b> <a href="tel:9343207515" style={{ color: '#1D4ED8', fontWeight: '800', textDecoration: 'none' }}>9343207515</a>
                 </div>
 
-                {/* INTELLIGENT PICK-UP SLOT SELECTOR */}
+                {/* INTELLIGENT PICK-UP SLOT SELECTOR (24h Cutoff • Max 6 Slots • Custom Request) */}
                 <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed #93C5FD' }}>
-                  <div style={{ fontWeight: '800', color: '#4A121E', fontSize: '0.78rem', marginBottom: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div style={{ fontWeight: '800', color: '#4A121E', fontSize: '0.78rem', marginBottom: '7px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '4px' }}>
                     <span>🕒 SELECT PICK-UP SLOT:</span>
-                    <span style={{ fontSize: '0.68rem', color: '#059669', fontWeight: '800' }}>Auto-scheduled fresh batch</span>
+                    <span style={{ fontSize: '0.67rem', color: '#059669', fontWeight: '800', background: '#ECFDF5', padding: '2px 7px', borderRadius: '10px', border: '1px solid #A7F3D0' }}>
+                      {pickupSettings.cutoffHours || 24}h Prep Rule • Max {pickupSettings.maxSlots || 6} Slots
+                    </span>
                   </div>
+
                   {upcomingPickupSlots.length === 0 ? (
-                    <div style={{ fontSize: '0.76rem', color: '#92400E', background: '#FEF3C7', padding: '8px 10px', borderRadius: '6px' }}>
-                      Pickup schedule flexible — please enter your preferred pickup date/time in the note below.
+                    <div style={{ fontSize: '0.76rem', color: '#92400E', background: '#FEF3C7', padding: '8px 10px', borderRadius: '6px', marginBottom: '8px' }}>
+                      No preset batch slots available right now — use Custom Slot below or leave a note.
                     </div>
                   ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      {upcomingPickupSlots.map(slot => {
-                        const isSelected = (selectedPickupSlot || upcomingPickupSlots[0]?.fullSlotValue) === slot.fullSlotValue;
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', marginBottom: '8px' }}>
+                      {upcomingPickupSlots.map((slot, idx) => {
+                        const isSelected = slotSelectionMode === 'SCHEDULED' && ((selectedPickupSlot || upcomingPickupSlots[0]?.fullSlotValue) === slot.fullSlotValue);
                         return (
                           <button
                             key={slot.slotId}
                             type="button"
-                            onClick={() => setSelectedPickupSlot(slot.fullSlotValue)}
+                            onClick={() => {
+                              setSlotSelectionMode('SCHEDULED');
+                              setSelectedPickupSlot(slot.fullSlotValue);
+                            }}
                             style={{
                               width: '100%',
                               textAlign: 'left',
-                              padding: '8px 10px',
+                              padding: '7px 9px',
                               borderRadius: '8px',
                               border: isSelected ? '2px solid #059669' : '1px solid #BFDBFE',
                               background: isSelected ? '#ECFDF5' : '#FFFFFF',
                               color: isSelected ? '#065F46' : '#1E3A8A',
                               cursor: 'pointer',
                               display: 'flex',
-                              justifyContent: 'space-between',
-                              alignItems: 'center',
-                              gap: '8px'
+                              flexDirection: 'column',
+                              gap: '2px',
+                              boxShadow: isSelected ? '0 2px 6px rgba(5, 150, 105, 0.16)' : 'none'
                             }}
                           >
-                            <div>
-                              <div style={{ fontWeight: '800', fontSize: '0.8rem' }}>
-                                {isSelected ? '✓ ' : ''}{slot.displayLabel}
-                              </div>
-                              <div style={{ fontSize: '0.7rem', color: isSelected ? '#047857' : '#64748B', marginTop: '1px' }}>
-                                {slot.label}{slot.rolledOverFromToday ? ' • Today closed — next week slot selected' : ''}
-                              </div>
-                            </div>
-                            {slot.isToday && (
-                              <span style={{ background: '#DEF7EC', color: '#03543F', padding: '2px 7px', borderRadius: '10px', fontSize: '0.66rem', fontWeight: '800', whiteSpace: 'nowrap' }}>
-                                TODAY
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' }}>
+                              <span style={{ fontWeight: '800', fontSize: '0.77rem', whiteSpace: 'nowrap' }}>
+                                {isSelected ? '✓ ' : ''}{slot.dateLabel}
                               </span>
-                            )}
+                              {idx === 0 && (
+                                <span style={{ background: '#FDE68A', color: '#4A121E', padding: '1px 5px', borderRadius: '6px', fontSize: '0.6rem', fontWeight: '900' }}>
+                                  NEXT
+                                </span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: '0.69rem', color: isSelected ? '#047857' : '#64748B', fontWeight: '700' }}>
+                              {slot.compactTime || slot.timeWindow}
+                            </div>
                           </button>
                         );
                       })}
+                    </div>
+                  )}
+
+                  {/* Custom Date & Time Option (> 24h Advance Request) */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextMode = slotSelectionMode === 'CUSTOM' ? 'SCHEDULED' : 'CUSTOM';
+                      setSlotSelectionMode(nextMode);
+                      if (nextMode === 'CUSTOM' && customSlotCheck.valid) {
+                        setSelectedPickupSlot(customSlotCheck.fullSlotValue);
+                      } else if (nextMode === 'SCHEDULED' && upcomingPickupSlots[0]) {
+                        setSelectedPickupSlot(upcomingPickupSlots[0].fullSlotValue);
+                      }
+                    }}
+                    style={{
+                      width: '100%',
+                      padding: '7px 10px',
+                      borderRadius: '8px',
+                      border: slotSelectionMode === 'CUSTOM' ? '2px solid #B45309' : '1px dashed #60A5FA',
+                      background: slotSelectionMode === 'CUSTOM' ? '#FFFBEB' : '#FFFFFF',
+                      color: slotSelectionMode === 'CUSTOM' ? '#92400E' : '#1D4ED8',
+                      fontWeight: '800',
+                      fontSize: '0.75rem',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center'
+                    }}
+                  >
+                    <span>📅 Custom Slot (On Request • &gt; {pickupSettings.cutoffHours || 24} hrs)</span>
+                    <span>{slotSelectionMode === 'CUSTOM' ? '▲ Close' : '▼ Select'}</span>
+                  </button>
+
+                  {slotSelectionMode === 'CUSTOM' && (
+                    <div style={{ marginTop: '8px', background: '#FFFFFF', border: '1.5px solid #FDE68A', borderRadius: '8px', padding: '10px' }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '8px', marginBottom: '8px' }}>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.67rem', fontWeight: '800', color: '#4A121E', marginBottom: '3px' }}>
+                            PICKUP DATE *
+                          </label>
+                          <input
+                            type="date"
+                            value={customSlotDate}
+                            min={toLocalYmd(new Date(Date.now() + (pickupSettings.cutoffHours || 24) * 3600000))}
+                            max={toLocalYmd(new Date(Date.now() + 45 * 86400000))}
+                            onChange={e => setCustomSlotDate(e.target.value)}
+                            style={{ width: '100%', boxSizing: 'border-box', padding: '6px 8px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.78rem', fontWeight: '700' }}
+                          />
+                        </div>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.67rem', fontWeight: '800', color: '#4A121E', marginBottom: '3px' }}>
+                            PREFERRED TIME *
+                          </label>
+                          <input
+                            type="time"
+                            value={customSlotTime}
+                            onChange={e => setCustomSlotTime(e.target.value)}
+                            style={{ width: '100%', boxSizing: 'border-box', padding: '6px 8px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.78rem', fontWeight: '700' }}
+                          />
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                        {[
+                          { label: '11:00 AM', val: '11:00' },
+                          { label: '2:00 PM', val: '14:00' },
+                          { label: '5:00 PM', val: '17:00' },
+                          { label: '7:30 PM', val: '19:30' }
+                        ].map(preset => (
+                          <button
+                            key={preset.val}
+                            type="button"
+                            onClick={() => setCustomSlotTime(preset.val)}
+                            style={{
+                              padding: '3px 8px',
+                              borderRadius: '12px',
+                              border: customSlotTime === preset.val ? '1.5px solid #4A121E' : '1px solid #CBD5E1',
+                              background: customSlotTime === preset.val ? '#FAF6F0' : '#F8FAFC',
+                              color: '#4A121E',
+                              fontSize: '0.68rem',
+                              fontWeight: '800',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {customSlotCheck.valid ? (
+                        <div style={{ fontSize: '0.72rem', fontWeight: '800', color: '#065F46', background: '#ECFDF5', border: '1px solid #A7F3D0', padding: '6px 8px', borderRadius: '6px' }}>
+                          ✓ Selected: {customSlotCheck.fullSlotValue}
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: '0.72rem', fontWeight: '700', color: '#991B1B', background: '#FEF2F2', border: '1px solid #FECACA', padding: '6px 8px', borderRadius: '6px' }}>
+                          ⚠️ {customSlotCheck.error}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -3662,44 +3911,158 @@ export default function App() {
         {/* ------------------------------------------------------------- */}
         {/* VIEW 1: STORE FRONT & PRODUCT CATALOG                         */}
         {/* ------------------------------------------------------------- */}
-        {activeTab === 'store' && (
+        {activeTab === 'store' && (() => {
+          const matchesStoreCategory = (p) => {
+            if (storeCategoryFilter === 'ALL') return true;
+            const hay = `${p.sku || ''} ${p.name || ''} ${p.tag || ''}`.toUpperCase();
+            if (storeCategoryFilter === 'SAVORY') return !!(p.isMunchy || p.category === 'SAVORY' || hay.includes('MAKHANA') || hay.includes('MURMUR'));
+            if (storeCategoryFilter === 'MILLET') return /RAGI|JAWAR|QUINOA|TILL|NAVRATRI/.test(hay);
+            if (storeCategoryFilter === 'PROTEIN_KIDS') return /SATTU|GROUNDNUT|DATES|POPS|BESAN|CHANNA|PINNI/.test(hay);
+            if (storeCategoryFilter === 'WELLNESS') return /POST-DELIVERY|METHI|PANJEERI|AATA|GOND/.test(hay);
+            return true;
+          };
+          const displayedStoreProducts = activeStoreProducts.filter(matchesStoreCategory);
+
+          const hiddenReviewSet = new Set(reviewSettings.hiddenIds || []);
+          const featuredReviewSet = new Set(reviewSettings.featuredIds || []);
+          const positiveReviewsAll = (reviews || [])
+            .filter(r => (Number(r.rating) || 5) >= 4 && !hiddenReviewSet.has(r.id) && (r.comment || '').trim().length > 0)
+            .sort((a, b) => {
+              const af = featuredReviewSet.has(a.id) ? 1 : 0;
+              const bf = featuredReviewSet.has(b.id) ? 1 : 0;
+              if (af !== bf) return bf - af;
+              return new Date(b.createdAt || b.created_at || 0).getTime() - new Date(a.createdAt || a.created_at || 0).getTime();
+            });
+          const avgPublicRating = positiveReviewsAll.length > 0
+            ? (positiveReviewsAll.reduce((s, r) => s + (Number(r.rating) || 5), 0) / positiveReviewsAll.length).toFixed(1)
+            : '5.0';
+          const visibleShowcaseReviews = showAllPublicReviews ? positiveReviewsAll : positiveReviewsAll.slice(0, 6);
+
+          return (
+          <>
           <div className="store-main-layout">
             
             {/* Catalog Grid */}
             <div>
-              {/* Hero Banner */}
+              {/* Hero Banner (2-Column Editorial Upgrade) */}
               <div style={{ 
-                background: 'linear-gradient(135deg, #4A121E 0%, #831843 100%)', 
-                borderRadius: '20px', 
-                padding: '28px', 
+                background: 'linear-gradient(135deg, #3B0D18 0%, #6D1433 55%, #831843 100%)', 
+                borderRadius: '22px', 
+                padding: '26px', 
                 color: '#fff', 
-                marginBottom: '24px',
+                marginBottom: '18px',
                 position: 'relative',
-                overflow: 'hidden'
+                overflow: 'hidden',
+                border: '1px solid rgba(253, 230, 138, 0.35)',
+                boxShadow: '0 12px 30px rgba(74, 18, 30, 0.2)'
               }}>
-                <div style={{ maxWidth: '600px' }}>
-                  <div style={{ display: 'inline-block', background: '#FDE68A', color: '#4A121E', padding: '4px 12px', borderRadius: '12px', fontSize: '0.75rem', fontWeight: '800', marginBottom: '10px' }}>
-                    100% ARTISANAL & HOMEMADE
+                <div className="tls-hero-grid">
+                  <div>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', background: '#FDE68A', color: '#4A121E', padding: '4px 12px', borderRadius: '20px', fontSize: '0.73rem', fontWeight: '800', marginBottom: '12px', letterSpacing: '0.4px' }}>
+                      <span>✨ 100% ARTISANAL &amp; HOMEMADE IN BANGALORE</span>
+                    </div>
+                    <h2 className="royal-title" style={{ fontSize: '1.95rem', fontWeight: '700', margin: '0 0 10px', lineHeight: 1.18, color: '#FFFBEB' }}>
+                      Nourishing Traditions, Crafted in Pure Desi Cow Ghee.
+                    </h2>
+                    <p style={{ margin: '0 0 16px', fontSize: '0.9rem', color: '#FDE68A', opacity: 0.92, lineHeight: 1.55 }}>
+                      Slow-roasted superfood laddus &amp; crunchy ghee munchies sweetened strictly with Unrefined Jaggery or Dates. Zero white sugar, zero preservatives.
+                    </p>
+                    <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        onClick={() => document.getElementById('store-menu-grid')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                        style={{ background: '#FDE68A', color: '#4A121E', border: 'none', padding: '10px 18px', borderRadius: '10px', fontWeight: '800', fontSize: '0.86rem', cursor: 'pointer', boxShadow: '0 4px 12px rgba(0,0,0,0.2)' }}
+                      >
+                        Explore Fresh Menu ↓
+                      </button>
+                      {positiveReviewsAll.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => document.getElementById('patron-reviews-showcase')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                          style={{ background: 'rgba(255,255,255,0.14)', color: '#FFFBEB', border: '1px solid rgba(253, 230, 138, 0.5)', padding: '9px 15px', borderRadius: '10px', fontWeight: '700', fontSize: '0.82rem', cursor: 'pointer' }}
+                        >
+                          ★ {avgPublicRating}/5 Patron Love ({positiveReviewsAll.length})
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <h2 style={{ fontSize: '1.8rem', fontWeight: '800', margin: '0 0 10px', lineHeight: 1.2 }}>
-                    Nourishing Traditions, Modern Superfoods.
-                  </h2>
-                  <p style={{ margin: 0, fontSize: '0.9rem', color: '#E2E8F0', lineHeight: 1.5 }}>
-                    Crafted strictly with Pure Desi Cow Ghee and Unrefined Jaggery. Free of artificial colors, preservatives, and white sugar.
-                  </p>
+
+                  <div style={{ position: 'relative', borderRadius: '16px', overflow: 'hidden', border: '2px solid rgba(253, 230, 138, 0.55)', boxShadow: '0 10px 24px rgba(0,0,0,0.3)', maxHeight: '220px' }}>
+                    <img
+                      src="images/hero_thali.jpg"
+                      alt="The Laddu Story Artisanal Thali"
+                      style={{ width: '100%', height: '220px', objectFit: 'cover', display: 'block' }}
+                      onError={(e) => { e.target.src = 'images/TheLadduStory_Logo.jpg'; }}
+                    />
+                    <div style={{ position: 'absolute', bottom: '8px', left: '8px', right: '8px', background: 'rgba(59, 13, 24, 0.86)', color: '#FDE68A', padding: '6px 10px', borderRadius: '8px', fontSize: '0.72rem', fontWeight: '800', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span>Fresh Mon / Wed / Sat Batches</span>
+                      <span>24h Advance Prep</span>
+                    </div>
+                  </div>
                 </div>
               </div>
 
-              {/* Products Section Header */}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-                <h3 style={{ fontSize: '1.3rem', fontWeight: '800', color: '#4A121E', margin: 0 }}>
-                  Signature Laddus & Savory Munchies ({activeStoreProducts.length} Varieties)
+              {/* 4-Badge Kitchen Promise Strip */}
+              <div className="tls-trust-strip">
+                {[
+                  { icon: '🧈', title: '100% Pure Cow Ghee', sub: 'Slow roasted small batches' },
+                  { icon: '🍯', title: 'Zero Refined Sugar', sub: 'Organic jaggery & dates' },
+                  { icon: '🕒', title: '24h Fresh Batch Prep', sub: 'Custom & scheduled pickup' },
+                  { icon: '🏡', title: 'Zero Preservatives', sub: 'Safe for kids & seniors' }
+                ].map(item => (
+                  <div key={item.title} style={{ background: '#FFFFFF', border: '1px solid #F3E8D2', borderRadius: '12px', padding: '10px 12px', display: 'flex', alignItems: 'center', gap: '10px', boxShadow: '0 2px 8px rgba(74, 18, 30, 0.03)' }}>
+                    <span style={{ fontSize: '1.3rem', flexShrink: 0 }}>{item.icon}</span>
+                    <div>
+                      <div style={{ fontSize: '0.78rem', fontWeight: '800', color: '#4A121E', lineHeight: 1.2 }}>{item.title}</div>
+                      <div style={{ fontSize: '0.68rem', color: '#64748B', marginTop: '1px' }}>{item.sub}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Products Section Header + Category Filter Pills */}
+              <div id="store-menu-grid" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+                <h3 className="royal-title" style={{ fontSize: '1.4rem', fontWeight: '700', color: '#4A121E', margin: 0 }}>
+                  Signature Laddus &amp; Savory Munchies ({displayedStoreProducts.length} {displayedStoreProducts.length === 1 ? 'Variety' : 'Varieties'})
                 </h3>
-                <span style={{ fontSize: '0.8rem', color: '#64748B' }}>Freshly roasted to order</span>
+                <span style={{ fontSize: '0.78rem', color: '#92400E', fontWeight: '700', background: '#FEF3C7', padding: '4px 10px', borderRadius: '12px' }}>
+                  🕒 Freshly prepared • Book {pickupSettings.cutoffHours || 24}h+ ahead
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '18px' }}>
+                {[
+                  { key: 'ALL', label: '✨ All Varieties' },
+                  { key: 'MILLET', label: '🌾 Millets & Seeds' },
+                  { key: 'PROTEIN_KIDS', label: '💪 Protein & Kids Pops' },
+                  { key: 'WELLNESS', label: '🌿 Wellness & Panjeeri' },
+                  { key: 'SAVORY', label: '🥣 Savory Munchies' }
+                ].map(cat => {
+                  const isActiveCat = storeCategoryFilter === cat.key;
+                  return (
+                    <button
+                      key={cat.key}
+                      type="button"
+                      onClick={() => setStoreCategoryFilter(cat.key)}
+                      style={{
+                        padding: '6px 13px',
+                        borderRadius: '20px',
+                        border: isActiveCat ? '2px solid #4A121E' : '1px solid #E2E8F0',
+                        background: isActiveCat ? '#4A121E' : '#FFFFFF',
+                        color: isActiveCat ? '#FDE68A' : '#475569',
+                        fontWeight: '800',
+                        fontSize: '0.78rem',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      {cat.label}
+                    </button>
+                  );
+                })}
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '20px' }}>
-                {activeStoreProducts.map(product => {
+                {displayedStoreProducts.map(product => {
                   const options = getProductWeightOptions(product);
                   const currentKey = getWeight(product.sku, product);
                   const currentOpt = options.find(o => o.key === currentKey) || options[0];
@@ -3715,12 +4078,13 @@ export default function App() {
                     <div 
                       key={product.id || product.sku}
                       id={`product-${product.sku}`}
+                      className="tls-product-card"
                       style={{ 
                         background: '#fff', 
                         borderRadius: '16px', 
                         overflow: 'hidden', 
-                        border: isHighlighted ? '2.5px solid #F59E0B' : '1px solid #E2E8F0', 
-                        boxShadow: isHighlighted ? '0 8px 25px rgba(245, 158, 11, 0.35)' : '0 4px 15px rgba(0,0,0,0.03)',
+                        border: isHighlighted ? '2.5px solid #F59E0B' : '1px solid #EFE4D2', 
+                        boxShadow: isHighlighted ? '0 8px 25px rgba(245, 158, 11, 0.35)' : '0 4px 16px rgba(74, 18, 30, 0.05)',
                         display: 'flex',
                         flexDirection: 'column',
                         opacity: isOutOfStock ? 0.75 : 1,
@@ -3999,8 +4363,8 @@ export default function App() {
                               style={{
                                 padding: '7px 3px',
                                 borderRadius: '8px',
-                                border: currentKey === opt.key ? '2px solid #831843' : '1px solid #CBD5E1',
-                                background: currentKey === opt.key ? '#E0F2FE' : '#fff',
+                                border: currentKey === opt.key ? '2px solid #831843' : '1px solid #E2E8F0',
+                                background: currentKey === opt.key ? '#FFFBEB' : '#fff',
                                 color: currentKey === opt.key ? '#4A121E' : '#475569',
                                 fontWeight: '800',
                                 fontSize: options.length === 3 ? '0.74rem' : '0.8rem',
@@ -4055,7 +4419,187 @@ export default function App() {
             </div>
 
           </div>
-        )}
+
+          {/* INDUSTRY-STANDARD POSITIVE PATRON REVIEWS SHOWCASE */}
+          <section
+            id="patron-reviews-showcase"
+            style={{
+              marginTop: '36px',
+              background: '#FFFFFF',
+              borderRadius: '22px',
+              border: '1px solid #EFE4D2',
+              padding: '28px',
+              boxShadow: '0 8px 28px rgba(74, 18, 30, 0.05)'
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px', marginBottom: '20px', borderBottom: '1px solid #F3E8D2', paddingBottom: '16px' }}>
+              <div>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', background: '#FEF3C7', color: '#92400E', padding: '4px 10px', borderRadius: '12px', fontSize: '0.72rem', fontWeight: '800', marginBottom: '6px' }}>
+                  <span>★ {avgPublicRating} / 5.0 AVERAGE RATING</span>
+                  <span>•</span>
+                  <span>{positiveReviewsAll.length > 0 ? `${positiveReviewsAll.length} VERIFIED REVIEWS` : 'ARTISANAL KITCHEN TRUST'}</span>
+                </div>
+                <h3 className="royal-title" style={{ margin: 0, fontSize: '1.55rem', color: '#4A121E', fontWeight: '700' }}>
+                  Loved by Bangalore Families
+                </h3>
+                <p style={{ margin: '4px 0 0', fontSize: '0.84rem', color: '#64748B' }}>
+                  Authentic tasting notes from families enjoying our Pure Desi Cow Ghee &amp; Unrefined Jaggery batches.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const defaultProd = activeStoreProducts[0] || products[0];
+                  if (!defaultProd) return;
+                  setSelectedProductForReview(defaultProd);
+                  setIsStaffReviewMode(false);
+                  setReviewRatingInput(5);
+                  setReviewCommentInput('');
+                  setReviewOrderIdInput('');
+                  setReviewSuccessMsg('');
+                  if (customerUser) {
+                    setReviewNameInput(customerUser.name || '');
+                    setReviewPhoneInput(customerUser.phone || '');
+                  }
+                }}
+                style={{
+                  background: 'linear-gradient(135deg, #4A121E 0%, #831843 100%)',
+                  color: '#FFFBEB',
+                  border: 'none',
+                  padding: '10px 18px',
+                  borderRadius: '10px',
+                  fontWeight: '800',
+                  fontSize: '0.84rem',
+                  cursor: 'pointer',
+                  boxShadow: '0 4px 12px rgba(74, 18, 30, 0.2)'
+                }}
+              >
+                ✍️ Share Your Feedback
+              </button>
+            </div>
+
+            {visibleShowcaseReviews.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '26px', background: '#FAF6F0', borderRadius: '14px', color: '#4A121E' }}>
+                <div style={{ fontSize: '1.8rem', marginBottom: '6px' }}>⭐⭐⭐⭐⭐</div>
+                <div style={{ fontWeight: '800', fontSize: '0.96rem' }}>Be the first patron to leave a tasting note!</div>
+                <div style={{ fontSize: '0.8rem', color: '#64748B', marginTop: '4px' }}>Verified 4★ and 5★ customer reviews appear here automatically.</div>
+              </div>
+            ) : (
+              <>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: '16px' }}>
+                  {visibleShowcaseReviews.map((rev, rIdx) => {
+                    const stars = Number(rev.rating) || 5;
+                    const author = (rev.customerName || rev.customer_name || 'Verified Patron').trim();
+                    const pSku = rev.productSku || rev.product_sku || '';
+                    const pName = rev.productName || rev.product_name || 'Artisanal Laddu';
+                    const isPinned = featuredReviewSet.has(rev.id);
+                    const hasOrder = !!(rev.orderId || rev.order_id);
+                    const rawDate = rev.createdAt || rev.created_at;
+                    const dateTxt = rawDate ? new Date(rawDate).toLocaleDateString('en-IN', { month: 'short', year: 'numeric' }) : 'Verified Patron';
+
+                    return (
+                      <div
+                        key={rev.id || rIdx}
+                        style={{
+                          background: isPinned ? 'linear-gradient(180deg, #FFFBEB 0%, #FFFFFF 100%)' : '#FAF6F0',
+                          borderRadius: '16px',
+                          border: isPinned ? '1.5px solid #F59E0B' : '1px solid #EFE4D2',
+                          padding: '18px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                          gap: '12px'
+                        }}
+                      >
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', gap: '6px', flexWrap: 'wrap' }}>
+                            <span style={{ color: '#D97706', fontSize: '0.95rem', letterSpacing: '1px', fontWeight: '900' }}>
+                              {'★'.repeat(stars)}
+                            </span>
+                            <div style={{ display: 'flex', gap: '5px', alignItems: 'center' }}>
+                              {isPinned && (
+                                <span style={{ background: '#FEF3C7', color: '#92400E', border: '1px solid #F59E0B', padding: '2px 7px', borderRadius: '10px', fontSize: '0.66rem', fontWeight: '800' }}>
+                                  ★ TOP PICK
+                                </span>
+                              )}
+                              {hasOrder && (
+                                <span style={{ background: '#ECFDF5', color: '#065F46', border: '1px solid #A7F3D0', padding: '2px 7px', borderRadius: '10px', fontSize: '0.66rem', fontWeight: '800' }}>
+                                  ✓ Verified Order
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <p style={{ margin: 0, fontSize: '0.88rem', color: '#1E293B', lineHeight: 1.55, fontStyle: 'italic' }}>
+                            “{rev.comment}”
+                          </p>
+                        </div>
+
+                        <div style={{ borderTop: '1px dashed #E2E8F0', paddingTop: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <div>
+                            <div style={{ fontWeight: '800', fontSize: '0.84rem', color: '#4A121E' }}>{author}</div>
+                            <div style={{ fontSize: '0.7rem', color: '#64748B' }}>{dateTxt}</div>
+                          </div>
+
+                          {pSku ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setStoreCategoryFilter('ALL');
+                                setHighlightedSku(pSku);
+                                setTimeout(() => {
+                                  document.getElementById(`product-${pSku}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                }, 80);
+                              }}
+                              style={{
+                                background: '#FFFFFF',
+                                color: '#831843',
+                                border: '1px solid #F3D1DC',
+                                padding: '4px 9px',
+                                borderRadius: '8px',
+                                fontSize: '0.72rem',
+                                fontWeight: '800',
+                                cursor: 'pointer'
+                              }}
+                            >
+                              🥣 {pName} →
+                            </button>
+                          ) : (
+                            <span style={{ fontSize: '0.72rem', color: '#831843', fontWeight: '700' }}>🥣 {pName}</span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {positiveReviewsAll.length > 6 && (
+                  <div style={{ textAlign: 'center', marginTop: '18px' }}>
+                    <button
+                      type="button"
+                      onClick={() => setShowAllPublicReviews(!showAllPublicReviews)}
+                      style={{
+                        background: '#FAF6F0',
+                        color: '#4A121E',
+                        border: '1.5px solid #B45309',
+                        padding: '8px 18px',
+                        borderRadius: '20px',
+                        fontWeight: '800',
+                        fontSize: '0.82rem',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      {showAllPublicReviews ? '▲ Show Fewer Reviews' : `▼ Read All ${positiveReviewsAll.length} Patron Reviews`}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+          </>
+          );
+        })()}
 
         {/* ------------------------------------------------------------- */}
         {/* VIEW 2: CUSTOMER ORDER TRACKING & PROFILE CRM                 */}
@@ -5870,8 +6414,39 @@ export default function App() {
               };
 
               const handleResetDefaultSlots = async () => {
-                if (!window.confirm('Reset slots to default (Monday, Wednesday, Saturday 5:00 PM - 9:00 PM)?')) return;
+                if (!window.confirm('Reset slots to default (Monday, Wednesday, Saturday 5:00 PM - 9:00 PM) with 24h cutoff & max 6 slots?')) return;
                 await savePickupSlots(DEFAULT_PICKUP_SLOTS);
+                await savePickupSettings(DEFAULT_PICKUP_SETTINGS);
+              };
+
+              const handleBlockHolidayDate = async (e) => {
+                if (e && e.preventDefault) e.preventDefault();
+                if (!holidayDateInput) {
+                  alert('Please pick a holiday/off-day date.');
+                  return;
+                }
+                const existing = Array.isArray(pickupSettings.blockedDates) ? pickupSettings.blockedDates : [];
+                const filtered = existing.filter(b => (typeof b === 'string' ? b : b?.date) !== holidayDateInput);
+                const nextBlocked = [...filtered, { date: holidayDateInput, reason: (holidayReasonInput || '').trim() || 'Kitchen Holiday' }]
+                  .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+                await savePickupSettings({ ...pickupSettings, blockedDates: nextBlocked });
+                setHolidayDateInput('');
+                setHolidayReasonInput('');
+              };
+
+              const handleQuickBlockYmd = async (ymd, label) => {
+                if (!window.confirm(`Mark ${ymd} (${label}) as a Holiday / Closed? Customers will not see this slot.`)) return;
+                const existing = Array.isArray(pickupSettings.blockedDates) ? pickupSettings.blockedDates : [];
+                if (existing.some(b => (typeof b === 'string' ? b : b?.date) === ymd)) return;
+                const nextBlocked = [...existing, { date: ymd, reason: `Closed (${label})` }]
+                  .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+                await savePickupSettings({ ...pickupSettings, blockedDates: nextBlocked });
+              };
+
+              const handleUnblockHolidayDate = async (dateStr) => {
+                const existing = Array.isArray(pickupSettings.blockedDates) ? pickupSettings.blockedDates : [];
+                const nextBlocked = existing.filter(b => (typeof b === 'string' ? b : b?.date) !== dateStr);
+                await savePickupSettings({ ...pickupSettings, blockedDates: nextBlocked });
               };
 
               return (
@@ -5879,10 +6454,10 @@ export default function App() {
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px', flexWrap: 'wrap', gap: '12px' }}>
                     <div>
                       <h2 style={{ fontSize: '1.4rem', fontWeight: '800', color: '#4A121E', margin: 0 }}>
-                        Intelligent Kitchen Pick-up Slot Manager
+                        Intelligent Kitchen Pick-up Slot &amp; Holiday Manager
                       </h2>
                       <div style={{ fontSize: '0.82rem', color: '#64748B' }}>
-                        Configure recurring weekly days or special festive dates. Automatically skips expired same-day cutoffs and updates the live Customer Storefront in real time.
+                        Enforces {pickupSettings.cutoffHours || 24}-hour advance cutoff before slot start time, displays max {pickupSettings.maxSlots || 6} slots + allows customer Custom Slots (&gt; {pickupSettings.cutoffHours || 24}h).
                       </div>
                     </div>
                     <button
@@ -5894,26 +6469,126 @@ export default function App() {
                     </button>
                   </div>
 
+                  {/* CUTOFF RULE + HOLIDAY OFF-DAYS CONTROLLER */}
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '14px', marginBottom: '18px' }}>
+                    <div style={{ background: '#FAF6F0', border: '1.5px solid #FDE68A', borderRadius: '14px', padding: '14px 16px' }}>
+                      <div style={{ fontSize: '0.84rem', fontWeight: '800', color: '#4A121E', marginBottom: '10px' }}>
+                        ⏱️ Prep Cutoff &amp; Checkout Limit Rules
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.7rem', fontWeight: '800', color: '#64748B', marginBottom: '4px' }}>
+                            MIN ADVANCE PREP CUTOFF
+                          </label>
+                          <select
+                            value={pickupSettings.cutoffHours ?? 24}
+                            onChange={e => savePickupSettings({ ...pickupSettings, cutoffHours: Number(e.target.value) })}
+                            style={{ width: '100%', padding: '8px', borderRadius: '8px', border: '1px solid #CBD5E1', fontSize: '0.82rem', fontWeight: '800', background: '#fff' }}
+                          >
+                            <option value={24}>24 Hours Before Start (Default)</option>
+                            <option value={12}>12 Hours Before Start</option>
+                            <option value={36}>36 Hours Before Start</option>
+                            <option value={48}>48 Hours Before Start</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '0.7rem', fontWeight: '800', color: '#64748B', marginBottom: '4px' }}>
+                            MAX SLOTS SHOWN TO CUSTOMER
+                          </label>
+                          <select
+                            value={pickupSettings.maxSlots ?? 6}
+                            onChange={e => savePickupSettings({ ...pickupSettings, maxSlots: Number(e.target.value) })}
+                            style={{ width: '100%', padding: '8px', borderRadius: '8px', border: '1px solid #CBD5E1', fontSize: '0.82rem', fontWeight: '800', background: '#fff' }}
+                          >
+                            <option value={4}>Max 4 Slots</option>
+                            <option value={6}>Max 6 Slots (Default)</option>
+                            <option value={8}>Max 8 Slots</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+
+                    <form onSubmit={handleBlockHolidayDate} style={{ background: '#FEF2F2', border: '1.5px solid #FECACA', borderRadius: '14px', padding: '14px 16px' }}>
+                      <div style={{ fontSize: '0.84rem', fontWeight: '800', color: '#991B1B', marginBottom: '8px' }}>
+                        🗓️ Block a Holiday / Kitchen Off-Day
+                      </div>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                        <input
+                          type="date"
+                          required
+                          value={holidayDateInput}
+                          min={toLocalYmd(new Date())}
+                          onChange={e => setHolidayDateInput(e.target.value)}
+                          style={{ padding: '7px 9px', borderRadius: '8px', border: '1px solid #FCA5A5', fontSize: '0.82rem', fontWeight: '700' }}
+                        />
+                        <input
+                          type="text"
+                          placeholder="Reason (e.g. Festival / Off-day)"
+                          value={holidayReasonInput}
+                          onChange={e => setHolidayReasonInput(e.target.value)}
+                          style={{ flex: 1, minWidth: '140px', padding: '7px 9px', borderRadius: '8px', border: '1px solid #FCA5A5', fontSize: '0.82rem' }}
+                        />
+                        <button
+                          type="submit"
+                          style={{ background: '#991B1B', color: '#fff', border: 'none', padding: '7px 14px', borderRadius: '8px', fontWeight: '800', fontSize: '0.8rem', cursor: 'pointer' }}
+                        >
+                          🚫 Block Date
+                        </button>
+                      </div>
+                      {(pickupSettings.blockedDates || []).length > 0 && (
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          {(pickupSettings.blockedDates || []).map(b => {
+                            const dt = typeof b === 'string' ? b : b.date;
+                            const rs = typeof b === 'object' && b.reason ? b.reason : 'Holiday';
+                            return (
+                              <span key={dt} style={{ background: '#fff', border: '1px solid #FCA5A5', color: '#991B1B', padding: '3px 8px', borderRadius: '12px', fontSize: '0.72rem', fontWeight: '800', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                                <span>{dt} ({rs})</span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleUnblockHolidayDate(dt)}
+                                  style={{ background: 'none', border: 'none', color: '#991B1B', fontWeight: '900', cursor: 'pointer', padding: 0 }}
+                                  title="Unblock holiday"
+                                >
+                                  ✕
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </form>
+                  </div>
+
                   {/* LIVE CUSTOMER STOREFRONT PREVIEW */}
                   <div style={{ background: '#ECFDF5', border: '1.5px solid #86EFAC', borderRadius: '14px', padding: '14px 18px', marginBottom: '20px' }}>
                     <div style={{ fontSize: '0.82rem', fontWeight: '800', color: '#065F46', marginBottom: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
-                      <span>👁️ LIVE CUSTOMER VIEW: UPCOMING PICK-UP SLOTS SHOWN AT CHECKOUT RIGHT NOW</span>
-                      <span style={{ fontSize: '0.72rem', color: '#047857' }}>Sorted chronologically • 15-min closing cutoff active</span>
+                      <span>👁️ LIVE CUSTOMER VIEW: UPCOMING PICK-UP SLOTS ({upcomingPickupSlots.length} OF MAX {pickupSettings.maxSlots || 6} SHOWN)</span>
+                      <span style={{ fontSize: '0.72rem', color: '#047857' }}>{pickupSettings.cutoffHours || 24}h before start cutoff • Holidays hidden</span>
                     </div>
                     {upcomingPickupSlots.length === 0 ? (
                       <div style={{ fontSize: '0.82rem', color: '#991B1B', fontWeight: '700' }}>
-                        No active pick-up slots enabled. Customers will see a flexible pickup note box.
+                        No active pick-up slots enabled. Customers can still request a Custom Slot (&gt; {pickupSettings.cutoffHours || 24}h ahead).
                       </div>
                     ) : (
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '10px' }}>
                         {upcomingPickupSlots.map((up, i) => (
-                          <div key={up.slotId} style={{ background: '#fff', border: i === 0 ? '2px solid #059669' : '1px solid #A7F3D0', borderRadius: '10px', padding: '10px 12px' }}>
-                            <div style={{ fontWeight: '800', fontSize: '0.84rem', color: '#065F46' }}>
-                              {i === 0 ? '⭐ ' : ''}{up.displayLabel}
+                          <div key={up.slotId} style={{ background: '#fff', border: i === 0 ? '2px solid #059669' : '1px solid #A7F3D0', borderRadius: '10px', padding: '10px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                            <div>
+                              <div style={{ fontWeight: '800', fontSize: '0.84rem', color: '#065F46' }}>
+                                {i === 0 ? '⭐ ' : ''}{up.displayLabel}
+                              </div>
+                              <div style={{ fontSize: '0.73rem', color: '#64748B', marginTop: '2px' }}>
+                                {up.label}
+                              </div>
                             </div>
-                            <div style={{ fontSize: '0.73rem', color: '#64748B', marginTop: '2px' }}>
-                              {up.label} {up.rolledOverFromToday ? '(Rolled to next week)' : ''}
-                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleQuickBlockYmd(up.ymd, up.dateLabel)}
+                              title="Block this date as a holiday"
+                              style={{ background: '#FEF2F2', color: '#991B1B', border: '1px solid #FECACA', borderRadius: '6px', padding: '3px 7px', fontSize: '0.68rem', fontWeight: '800', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                            >
+                              🚫 Holiday
+                            </button>
                           </div>
                         ))}
                       </div>
@@ -6404,9 +7079,54 @@ export default function App() {
                               "{r.comment || 'Pure cow ghee taste was amazing! Highly recommended.'}"
                             </div>
 
-                            <div style={{ borderTop: '1px solid #F1F5F9', paddingTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.72rem', color: '#94A3B8' }}>
+                            <div style={{ borderTop: '1px solid #F1F5F9', paddingTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '0.72rem', color: '#94A3B8' }}>
                               <span>📅 {formattedDate}</span>
-                              <span style={{ color: '#059669', fontWeight: '700' }}>✓ Verified Tasting</span>
+                              {stars >= 4 && r.id ? (
+                                <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const fList = reviewSettings.featuredIds || [];
+                                      const nextFeatured = fList.includes(r.id) ? fList.filter(x => x !== r.id) : [...fList, r.id];
+                                      saveReviewSettings({ ...reviewSettings, featuredIds: nextFeatured });
+                                    }}
+                                    style={{
+                                      background: (reviewSettings.featuredIds || []).includes(r.id) ? '#FEF3C7' : '#F8FAFC',
+                                      color: (reviewSettings.featuredIds || []).includes(r.id) ? '#92400E' : '#475569',
+                                      border: '1px solid #FDE68A',
+                                      padding: '2px 7px',
+                                      borderRadius: '6px',
+                                      fontSize: '0.68rem',
+                                      fontWeight: '800',
+                                      cursor: 'pointer'
+                                    }}
+                                  >
+                                    {(reviewSettings.featuredIds || []).includes(r.id) ? '★ Featured' : '☆ Feature'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const hList = reviewSettings.hiddenIds || [];
+                                      const nextHidden = hList.includes(r.id) ? hList.filter(x => x !== r.id) : [...hList, r.id];
+                                      saveReviewSettings({ ...reviewSettings, hiddenIds: nextHidden });
+                                    }}
+                                    style={{
+                                      background: (reviewSettings.hiddenIds || []).includes(r.id) ? '#FEF2F2' : '#ECFDF5',
+                                      color: (reviewSettings.hiddenIds || []).includes(r.id) ? '#991B1B' : '#065F46',
+                                      border: (reviewSettings.hiddenIds || []).includes(r.id) ? '1px solid #FECACA' : '1px solid #A7F3D0',
+                                      padding: '2px 7px',
+                                      borderRadius: '6px',
+                                      fontSize: '0.68rem',
+                                      fontWeight: '800',
+                                      cursor: 'pointer'
+                                    }}
+                                  >
+                                    {(reviewSettings.hiddenIds || []).includes(r.id) ? '🙈 Hidden' : '👁️ On Store'}
+                                  </button>
+                                </div>
+                              ) : (
+                                <span style={{ color: '#059669', fontWeight: '700' }}>✓ Verified Tasting</span>
+                              )}
                             </div>
                           </div>
                         );
