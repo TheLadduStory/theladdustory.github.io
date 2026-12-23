@@ -1,0 +1,6 @@
+file 'C:/Users/navin/TheLadduStory/raw_videos/work_v3/part_v3_1.mp4'
+file 'C:/Users/navin/TheLadduStory/raw_videos/work_v3/part_v3_2.mp4'
+file 'C:/Users/navin/TheLadduStory/raw_videos/work_v3/part_v3_3.mp4'
+file 'C:/Users/navin/TheLadduStory/raw_videos/work_v3/part_v3_4.mp4'
+file 'C:/Users/navin/TheLadduStory/raw_videos/work_v3/part_v3_5.mp4'
+file 'C:/Users/navin/TheLadduStory/raw_videos/work_v3/part_v3_6.mp4'
